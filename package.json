@@ -1,0 +1,81 @@
+{
+  "name": "neonix-browser",
+  "version": "1.0.1",
+  "description": "Neonix — browser gaming con adblock integrato",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "icon": "electron scripts/make-icon.js",
+    "build": "electron-builder --win",
+    "build:dir": "electron-builder --win --dir",
+    "release": "node scripts/release.js"
+  },
+  "author": "Neonix",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "@fontsource/orbitron": "^5.3.0",
+    "@ghostery/adblocker-electron": "^2.20.3",
+    "cross-fetch": "^4.1.0",
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "Neonix",
+  "build": {
+    "appId": "app.neonix.browser",
+    "productName": "Neonix",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "build/icon.png",
+      "package.json",
+      "node_modules/@fontsource/orbitron/latin-700.css",
+      "node_modules/@fontsource/orbitron/latin-900.css",
+      "node_modules/@fontsource/orbitron/files/orbitron-latin-700-normal.woff2",
+      "node_modules/@fontsource/orbitron/files/orbitron-latin-900-normal.woff2",
+      "node_modules/@fontsource/orbitron/files/orbitron-latin-700-normal.woff",
+      "node_modules/@fontsource/orbitron/files/orbitron-latin-900-normal.woff"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "Neonix",
+      "artifactName": "Neonix-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Neonix-Portable-${version}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Al6xander21",
+        "repo": "neonix-browser",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

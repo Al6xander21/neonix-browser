@@ -1,0 +1,42 @@
+// Ponte sicuro tra l'interfaccia e il processo principale.
+const { contextBridge, ipcRenderer } = require('electron');
+
+const invoke = (ch) => (...args) => ipcRenderer.invoke(ch, ...args);
+const on = (ch) => (cb) => {
+  const fn = (_e, ...args) => cb(...args);
+  ipcRenderer.on(ch, fn);
+  return () => ipcRenderer.removeListener(ch, fn);
+};
+
+contextBridge.exposeInMainWorld('neonix', {
+  settings: { get: invoke('settings:get'), set: invoke('settings:set'), onChange: on('settings:changed') },
+  adblock: {
+    status: invoke('adblock:status'),
+    setGlobal: invoke('adblock:set-global'),
+    setSite: invoke('adblock:set-site'),
+    tabCount: invoke('adblock:tab-count'),
+    resetTab: invoke('adblock:reset-tab'),
+    updateLists: invoke('adblock:update-lists'),
+    onStatus: on('adblock:status'),
+    onBlocked: on('adblock:blocked'),
+  },
+  bookmarks: { get: invoke('bookmarks:get'), toggle: invoke('bookmarks:toggle'), remove: invoke('bookmarks:remove'), onChange: on('bookmarks:changed') },
+  history: { add: invoke('history:add'), update: invoke('history:update'), get: invoke('history:get'), remove: invoke('history:remove'), clear: invoke('history:clear') },
+  downloads: {
+    get: invoke('downloads:get'), open: invoke('downloads:open'), show: invoke('downloads:show'),
+    cancel: invoke('downloads:cancel'), pause: invoke('downloads:pause'), clear: invoke('downloads:clear'),
+    folder: invoke('downloads:folder'), onUpdate: on('downloads:update'),
+  },
+  session: { save: (tabs) => ipcRenderer.send('session:save', tabs) },
+  data: { clear: invoke('data:clear') },
+  win: {
+    toggleFullscreen: invoke('window:toggle-fullscreen'),
+    setOverlay: invoke('window:set-overlay'),
+    onFullscreen: on('window:fullscreen'),
+  },
+  app: { initialUrls: invoke('app:initial-urls'), version: invoke('app:version') },
+  update: { state: invoke('update:state'), check: invoke('update:check'), install: invoke('update:install'), onState: on('update:state') },
+  onOpenTab: on('tabs:open'),
+  onSearch: on('tabs:search'),
+  onShortcut: on('shortcut'),
+});
