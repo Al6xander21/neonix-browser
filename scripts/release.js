@@ -54,6 +54,20 @@ try {
   console.warn('⚠ Push del codice non riuscito: continuo comunque con la pubblicazione dell\'installer.');
 }
 
-// 5. Build e pubblicazione dell'installer (+ latest.yml usato dall'aggiornamento automatico)
-run('npx electron-builder --win nsis --publish always', { env: { ...process.env, GH_TOKEN: token } });
-console.log(`\n✔ Neonix ${pkg.version} pubblicato: https://github.com/${owner}/${REPO_NAME}/releases\n`);
+// 5. Build dell'installer + latest.yml (il file che Neonix legge per sapere se c'è un aggiornamento)
+run('npx electron-builder --win nsis --publish never');
+const dist = path.join(root, 'dist');
+const files = [`Neonix-Setup-${pkg.version}.exe`, `Neonix-Setup-${pkg.version}.exe.blockmap`, 'latest.yml'].map((f) => path.join(dist, f));
+for (const f of files) if (!fs.existsSync(f)) fail(`File mancante dopo la build: ${f}`);
+
+// 6. Pubblicazione su GitHub Releases (un solo caricamento, niente doppioni)
+const tag = `v${pkg.version}`;
+const quoted = files.map((f) => `"${f}"`).join(' ');
+let releaseExists = true;
+try { out(`gh release view ${tag} -R ${owner}/${REPO_NAME} --json tagName`); } catch { releaseExists = false; }
+if (releaseExists) {
+  run(`gh release upload ${tag} ${quoted} --clobber -R ${owner}/${REPO_NAME}`);
+} else {
+  run(`gh release create ${tag} ${quoted} -R ${owner}/${REPO_NAME} --title "Neonix ${pkg.version}" --notes "Scarica e installa Neonix-Setup-${pkg.version}.exe. Se Neonix è già installato si aggiorna da solo."`);
+}
+console.log(`\n✔ Neonix ${pkg.version} pubblicato: https://github.com/${owner}/${REPO_NAME}/releases/tag/${tag}\n`);
