@@ -1,6 +1,6 @@
 {
   "name": "neonix-browser",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Neonix — browser gaming con adblock integrato",
   "main": "src/main.js",
   "scripts": {
@@ -82,6 +82,6 @@
     "electronDownload": {
       "mirror": "https://github.com/castlabs/electron-releases/releases/download/"
     },
-    "afterPack": "scripts/vmp-sign.js"
+    "afterSign": "scripts/vmp-sign.js"
   }
 }
