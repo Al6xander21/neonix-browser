@@ -11,6 +11,10 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   const css = [
     '#movie_player.ad-showing video, #movie_player.ad-interrupting video { opacity: 0 !important; }',
     '#movie_player.ad-showing .ytp-ad-player-overlay-layout, #movie_player.ad-showing .ytp-ad-player-overlay { opacity: 0 !important; }',
+    // L'annuncio invisibile non deve ricevere clic (altrimenti apre la pagina dell'inserzionista).
+    '#movie_player.ad-showing .html5-video-container, #movie_player.ad-showing .ytp-ad-player-overlay-layout,',
+    '#movie_player.ad-showing .ytp-ad-player-overlay, #movie_player.ad-showing .ytp-ad-module a,',
+    '#movie_player.ad-showing [class*="ytp-ad-"]:not([class*="skip"]):not([class*="preview"]) { pointer-events: none !important; }',
     '#player-ads, ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer,',
     'ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, #masthead-ad,',
     'ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer), ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]',

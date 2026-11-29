@@ -1351,6 +1351,10 @@ function bindUi() {
   api.onShortcut(runShortcut);
   api.onOpenTab(({ url, background }) => createTab(url, { background: !!background, afterActive: true }));
   api.onSearch((q) => createTab(toUrl(q), { afterActive: true }));
+  api.onPopupBlocked(({ url }) => {
+    toast(`🛡 Popup pubblicitario bloccato (${hostOf(url) || 'sito sconosciuto'})`);
+    replay($('#btn-shield'), 'bump');
+  });
   api.win.onFullscreen((on) => document.body.classList.toggle('fullscreen', on));
   api.settings.onChange((s) => { settings = s; applySettings(); });
   api.bookmarks.onChange((list) => { bookmarks = list; renderBookmarksBar(); updateStar(); });

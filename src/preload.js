@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('neonix', {
   app: { initialUrls: invoke('app:initial-urls'), version: invoke('app:version') },
   update: { state: invoke('update:state'), check: invoke('update:check'), install: invoke('update:install'), onState: on('update:state') },
   onOpenTab: on('tabs:open'),
+  onPopupBlocked: on('popup:blocked'),
   onSearch: on('tabs:search'),
   onShortcut: on('shortcut'),
 });

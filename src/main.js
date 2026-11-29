@@ -4,7 +4,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { ElectronBlocker, adsAndTrackingLists } = require('@ghostery/adblocker-electron');
+const { ElectronBlocker, adsAndTrackingLists, Request } = require('@ghostery/adblocker-electron');
 const { parse: parseDomain } = require('tldts-experimental');
 const Store = require('./store');
 const { setupUpdater } = require('./updater');
@@ -188,28 +188,90 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
     return undefined;
   };
 
-  const countBlocked = (request) => {
-    const s = settings.get();
-    s.blockedTotal = (s.blockedTotal || 0) + 1;
-    settings.save();
-    const id = request.tabId;
-    if (id !== undefined && id !== -1) {
-      tabBlocked.set(id, (tabBlocked.get(id) || 0) + 1);
-      pendingBlockedNotify.add(id);
-    }
-    scheduleBlockedFlush();
-  };
+  const countBlocked = (request) => countBlockedFor(request.tabId);
   blocker.on('request-blocked', countBlocked);
   blocker.on('request-redirected', countBlocked); // script pubblicitari sostituiti da versioni innocue
 
   blocker.enableBlockingInSession(ses);
   blockerReady = true;
   send('adblock:status', adblockStatus());
+  loadPopupHosts(forceRefresh).catch((err) => console.error('Regole popup non caricate', err));
 }
 
 // YouTube riconosce gli scriptlet delle liste e blocca il video ("Hai riscontrato interruzioni?").
 // Lì usiamo invece il "salta pubblicità" di frame-preload.js.
 const YOUTUBE_HOSTS = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i;
+
+function countBlockedFor(tabId) {
+  const s = settings.get();
+  s.blockedTotal = (s.blockedTotal || 0) + 1;
+  settings.save();
+  if (tabId !== undefined && tabId !== -1) {
+    tabBlocked.set(tabId, (tabBlocked.get(tabId) || 0) + 1);
+    pendingBlockedNotify.add(tabId);
+  }
+  scheduleBlockedFlush();
+}
+
+// ------------------------------------------------------------------ blocco popup
+// Il motore Ghostery ignora le regole "$popup" delle liste: le estraiamo noi e le usiamo
+// per bloccare le finestre/schede pubblicitarie aperte dai siti.
+let popupHosts = new Set();
+const AD_CLICK_HOSTS = /(^|\.)(googleadservices\.com|doubleclick\.net|googlesyndication\.com|adservice\.google\.[a-z.]+|ad\.doubleclick\.net)$/i;
+const AD_CLICK_PATH = /\/pagead\/|\/aclk\?|[?&]adurl=/i;
+
+async function loadPopupHosts(forceRefresh = false) {
+  const file = path.join(app.getPath('userData'), 'popup-hosts.json');
+  let stale = true;
+  try { stale = Date.now() - fs.statSync(file).mtimeMs > LISTS_MAX_AGE; } catch { /* nessun file */ }
+  if (!forceRefresh && !stale) {
+    try { popupHosts = new Set(JSON.parse(fs.readFileSync(file, 'utf8'))); return; } catch { /* rigenera */ }
+  }
+  const hosts = new Set();
+  const lists = [...adsAndTrackingLists, ...EXTRA_LISTS];
+  await Promise.all(lists.map(async (listUrl) => {
+    try {
+      const text = await (await fetch(listUrl)).text();
+      for (const line of text.split('\n')) {
+        // es. ||dominio-pubblicita.com^$popup   oppure  ||dominio.com^$popup,third-party
+        const m = /^\|\|([a-z0-9.-]+\.[a-z]{2,})\^?\$([^#\s]+)$/i.exec(line.trim());
+        if (!m) continue;
+        const opts = m[2].split(',');
+        if (opts.includes('popup') && !opts.some((o) => o.startsWith('domain=') || o.startsWith('~') || o === 'badfilter')) {
+          hosts.add(m[1].toLowerCase());
+        }
+      }
+    } catch { /* lista non raggiungibile: si usano le altre */ }
+  }));
+  if (hosts.size) {
+    popupHosts = hosts;
+    fs.writeFileSync(file, JSON.stringify([...hosts]));
+  }
+}
+
+function hostMatches(set, hostname) {
+  let h = hostname.toLowerCase();
+  while (h.includes('.')) {
+    if (set.has(h)) return true;
+    h = h.slice(h.indexOf('.') + 1);
+  }
+  return false;
+}
+
+function isAdPopup(url, openerUrl) {
+  if (!blocker || !blockerReady || !settings.get().adblock) return false;
+  if (openerUrl && isSiteAllowed(openerUrl)) return false;
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  if (!/^https?:$/.test(u.protocol)) return false;
+  if (AD_CLICK_HOSTS.test(u.hostname) || AD_CLICK_PATH.test(u.pathname + u.search)) return true;
+  if (hostMatches(popupHosts, u.hostname)) return true;
+  // Domini pubblicitari delle liste normali (valutati come se fossero un riquadro incorporato)
+  try {
+    const { match } = blocker.match(Request.fromRawDetails({ url, sourceUrl: openerUrl || '', type: 'sub_frame' }));
+    return !!match;
+  } catch { return false; }
+}
 
 function scriptletsFor(url, wc) {
   const none = { code: '', youtube: false };
@@ -412,7 +474,14 @@ function setupGuestContents(contents) {
   // target=_blank e window.open → nuova scheda
   contents.setWindowOpenHandler(({ url, disposition }) => {
     if (url && url !== 'about:blank') {
-      host()?.send('tabs:open', { url, background: disposition === 'background-tab' });
+      let opener = '';
+      try { opener = contents.getURL(); } catch { /* ignora */ }
+      if (isAdPopup(url, opener)) {
+        countBlockedFor(contents.id);
+        host()?.send('popup:blocked', { url });
+      } else {
+        host()?.send('tabs:open', { url, background: disposition === 'background-tab' });
+      }
     }
     return { action: 'deny' };
   });
