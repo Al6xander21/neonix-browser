@@ -6,14 +6,64 @@ const { webFrame, ipcRenderer } = require('electron');
 const YOUTUBE_AD_SKIPPER = `(() => {
   if (window.__neonixYtSkipper) return;
   window.__neonixYtSkipper = true;
+
+  // 1) Gli annunci vengono tolti dai dati che YouTube manda al player (pagina iniziale,
+  //    risposte /youtubei/v1/player e /next): il player non sa che c'erano, quindi non
+  //    li mostra né all'inizio né a metà video.
+  const AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+  const hasAdKeys = (s) => typeof s === 'string' && AD_KEYS.some((k) => s.indexOf(k) !== -1);
+  const pruneOne = (o) => { if (o && typeof o === 'object') for (const k of AD_KEYS) if (k in o) delete o[k]; };
+  const prune = (o) => {
+    try {
+      if (!o || typeof o !== 'object') return o;
+      const list = Array.isArray(o) ? o : [o];
+      for (const x of list) {
+        if (!x || typeof x !== 'object') continue;
+        pruneOne(x);
+        pruneOne(x.playerResponse);
+        if (x.response) pruneOne(x.response.playerResponse);
+      }
+    } catch (e) {}
+    return o;
+  };
+  let initialPlayerResponse;
+  try {
+    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+      configurable: true,
+      get: () => initialPlayerResponse,
+      set: (v) => { initialPlayerResponse = prune(v); },
+    });
+  } catch (e) {}
+  const nativeParse = JSON.parse;
+  JSON.parse = function (text, reviver) {
+    const r = nativeParse.call(this, text, reviver);
+    return hasAdKeys(text) ? prune(r) : r;
+  };
+  const nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const p = nativeFetch.apply(this, arguments);
+    if (!/\\/youtubei\\/v1\\/(player|next|reel)/.test(url)) return p;
+    return p.then(async (res) => {
+      try {
+        const text = await res.clone().text();
+        if (!hasAdKeys(text)) return res;
+        const obj = prune(nativeParse(text));
+        const clean = new Response(JSON.stringify(obj), { status: res.status, statusText: res.statusText, headers: res.headers });
+        Object.defineProperty(clean, 'url', { value: res.url });
+        return clean;
+      } catch (e) { return res; }
+    });
+  };
+
+  // 2) Riserva: se un annuncio arrivasse comunque, resta coperto e viene saltato subito.
   // NB: i contenitori delle pubblicità DENTRO il player non vanno nascosti con display:none,
   // altrimenti YouTube non avvia il video. Lì rendiamo solo trasparente il video dell'annuncio.
   const css = [
     // Durante l'annuncio il player viene coperto da uno schermo nero di Neonix: niente video,
     // niente tasto "Salta", niente barra gialla. Il velo blocca anche i clic sull'annuncio.
     '#movie_player.ad-showing::after, #movie_player.ad-interrupting::after {',
-    '  content: "Pubblicità saltata da Neonix"; position: absolute; inset: 0; z-index: 2147483647; background: #000; pointer-events: auto;',
-    '  display: flex; align-items: center; justify-content: center; color: #8a8aa3; font: 500 14px "Segoe UI", system-ui, sans-serif; letter-spacing: .02em; }',
+    '  content: ""; position: absolute; inset: 0; z-index: 2147483647; background: #000; pointer-events: auto; }',
     '#movie_player.ad-showing video, #movie_player.ad-interrupting video { opacity: 0 !important; }',
     '#movie_player.ad-showing .ytp-ad-player-overlay-layout, #movie_player.ad-showing .ytp-ad-player-overlay { opacity: 0 !important; }',
     // L'annuncio invisibile non deve ricevere clic (altrimenti apre la pagina dell'inserzionista).
