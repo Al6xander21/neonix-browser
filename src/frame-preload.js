@@ -1,5 +1,12 @@
 // Gira all'inizio di ogni pagina (e di ogni iframe) aperta nelle schede.
-const { webFrame } = require('electron');
+const { webFrame, ipcRenderer } = require('electron');
+
+// 0) Anti-pubblicità: gli scriptlet (es. quelli che tolgono le pubblicità di YouTube)
+//    devono partire PRIMA degli script del sito, quindi li chiediamo in modo sincrono.
+try {
+  const code = ipcRenderer.sendSync('neonix:scriptlets', location.href);
+  if (code) webFrame.executeJavaScript(code);
+} catch { /* pagina speciale o blocco non pronto */ }
 
 // 1) Passkey: alcuni siti chiedono a Windows una passkey appena si apre la pagina, e così
 //    compare da sola la finestra "Sicurezza di Windows". Qui lasciamo passare la richiesta

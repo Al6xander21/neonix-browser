@@ -1,6 +1,6 @@
 {
   "name": "neonix-browser",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Neonix — browser gaming con adblock integrato",
   "main": "src/main.js",
   "scripts": {
@@ -17,7 +17,8 @@
     "@fontsource/orbitron": "^5.3.0",
     "@ghostery/adblocker-electron": "^2.20.3",
     "cross-fetch": "^4.1.0",
-    "electron-updater": "^6.8.11"
+    "electron-updater": "^6.8.11",
+    "tldts-experimental": "^7.6.3"
   },
   "devDependencies": {
     "electron": "^45.5.0",

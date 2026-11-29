@@ -5,6 +5,7 @@ const {
 const path = require('path');
 const fs = require('fs');
 const { ElectronBlocker, adsAndTrackingLists } = require('@ghostery/adblocker-electron');
+const { parse: parseDomain } = require('tldts-experimental');
 const Store = require('./store');
 const { setupUpdater } = require('./updater');
 
@@ -153,12 +154,33 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
     if (!shouldFilter(details)) return callback({});
     return origHeaders(details, callback);
   };
+  void origCosmetic;
+  // Stili che nascondono i riquadri pubblicitari. Gli script (scriptlet) NON vengono
+  // iniettati qui: arriverebbero troppo tardi (es. YouTube). Li inietta frame-preload.js
+  // in modo sincrono all'avvio della pagina, vedi scriptletsFor().
   blocker.onInjectCosmeticFilters = async (event, url, msg) => {
     if (!settings.get().adblock) return undefined;
     let top = url;
-    try { top = event.sender.getURL() || url; } catch { /* ignore */ }
+    try { top = event.sender.getURL() || url; } catch { /* ignora */ }
     if (isSiteAllowed(top) || isSiteAllowed(url)) return undefined;
-    return origCosmetic(event, url, msg);
+    const parsed = parseDomain(url);
+    const firstRun = msg === undefined;
+    const { active, styles } = blocker.getCosmeticsFilters({
+      url,
+      hostname: parsed.hostname || '',
+      domain: parsed.domain || '',
+      classes: msg?.classes,
+      hrefs: msg?.hrefs,
+      ids: msg?.ids,
+      getBaseRules: firstRun,
+      getInjectionRules: false,
+      getExtendedRules: false,
+      getRulesFromHostname: firstRun,
+      getRulesFromDOM: !firstRun,
+      callerContext: { frameId: event.frameId, processId: event.processId, lifecycle: msg?.lifecycle },
+    });
+    if (active !== false && styles.length > 0) event.sender.insertCSS(styles, { cssOrigin: 'user' });
+    return undefined;
   };
 
   const countBlocked = (request) => {
@@ -178,6 +200,26 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
   blocker.enableBlockingInSession(ses);
   blockerReady = true;
   send('adblock:status', adblockStatus());
+}
+
+function scriptletsFor(url, wc) {
+  if (!blocker || !blockerReady || !settings.get().adblock || !/^https?:/i.test(url)) return '';
+  let top = url;
+  try { top = wc.getURL() || url; } catch { /* ignora */ }
+  if (isSiteAllowed(top) || isSiteAllowed(url)) return '';
+  const parsed = parseDomain(url);
+  const { active, scripts } = blocker.getCosmeticsFilters({
+    url,
+    hostname: parsed.hostname || '',
+    domain: parsed.domain || '',
+    getBaseRules: false,
+    getInjectionRules: true,
+    getExtendedRules: false,
+    getRulesFromHostname: true,
+    getRulesFromDOM: false,
+  });
+  if (active === false || !scripts.length) return '';
+  return scripts.map((s) => `try{${s}}catch(e){}`).join('\n');
 }
 
 function scheduleBlockedFlush() {
@@ -446,6 +488,11 @@ function registerIpc(ses) {
     return s;
   });
 
+  // Richiesta sincrona dal preload di ogni pagina/iframe: restituisce gli scriptlet
+  // anti-pubblicità da eseguire subito, prima degli script del sito.
+  ipcMain.on('neonix:scriptlets', (event, url) => {
+    try { event.returnValue = scriptletsFor(String(url || ''), event.sender); } catch { event.returnValue = ''; }
+  });
   ipcMain.handle('adblock:status', () => adblockStatus());
   ipcMain.handle('adblock:set-global', (_e, enabled) => {
     settings.get().adblock = !!enabled;
