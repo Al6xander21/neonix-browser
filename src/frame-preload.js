@@ -9,6 +9,11 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   // NB: i contenitori delle pubblicità DENTRO il player non vanno nascosti con display:none,
   // altrimenti YouTube non avvia il video. Lì rendiamo solo trasparente il video dell'annuncio.
   const css = [
+    // Durante l'annuncio il player viene coperto da uno schermo nero di Neonix: niente video,
+    // niente tasto "Salta", niente barra gialla. Il velo blocca anche i clic sull'annuncio.
+    '#movie_player.ad-showing::after, #movie_player.ad-interrupting::after {',
+    '  content: "Pubblicità saltata da Neonix"; position: absolute; inset: 0; z-index: 2147483647; background: #000; pointer-events: auto;',
+    '  display: flex; align-items: center; justify-content: center; color: #8a8aa3; font: 500 14px "Segoe UI", system-ui, sans-serif; letter-spacing: .02em; }',
     '#movie_player.ad-showing video, #movie_player.ad-interrupting video { opacity: 0 !important; }',
     '#movie_player.ad-showing .ytp-ad-player-overlay-layout, #movie_player.ad-showing .ytp-ad-player-overlay { opacity: 0 !important; }',
     // L'annuncio invisibile non deve ricevere clic (altrimenti apre la pagina dell'inserzionista).
@@ -29,6 +34,7 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   };
   let skipping = false;
   let wasMuted = false;
+  let wasRate = 1;
   const SKIP_BUTTONS = '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button[id^="skip-button"]';
   const tick = () => {
     if (!document.documentElement) return;
@@ -41,6 +47,7 @@ const YOUTUBE_AD_SKIPPER = `(() => {
       if (!skipping) {
         skipping = true;
         wasMuted = video ? video.muted : false;
+        wasRate = video ? (video.playbackRate || 1) : 1;
       }
       if (video) {
         video.muted = true;
@@ -51,10 +58,20 @@ const YOUTUBE_AD_SKIPPER = `(() => {
       document.querySelectorAll(SKIP_BUTTONS).forEach((b) => { try { b.click(); } catch (e) {} });
     } else if (skipping) {
       skipping = false;
-      if (video) video.muted = wasMuted;
+      if (video) { video.muted = wasMuted; if (video.playbackRate !== wasRate) video.playbackRate = wasRate; }
+      // Finito l'annuncio, fai partire subito il video vero se il player è rimasto fermo.
+      [250, 800, 2000].forEach((ms) => setTimeout(() => {
+        try {
+          const st = player.getPlayerState ? player.getPlayerState() : null;
+          if ((st === -1 || st === 5) && !player.classList.contains('ad-showing')) player.playVideo();
+        } catch (e) {}
+      }, ms));
     }
   };
-  setInterval(tick, 200);
+  setInterval(tick, 100);
+  // Reagisce subito quando il video dell'annuncio si carica (gli eventi media non risalgono,
+  // ma si intercettano in fase di cattura).
+  ['loadedmetadata', 'playing'].forEach((ev) => document.addEventListener(ev, tick, true));
   const start = () => {
     const player = document.getElementById('movie_player');
     if (!player) { setTimeout(start, 300); return; }
