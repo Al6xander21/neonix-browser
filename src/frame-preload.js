@@ -1,11 +1,71 @@
 // Gira all'inizio di ogni pagina (e di ogni iframe) aperta nelle schede.
 const { webFrame, ipcRenderer } = require('electron');
 
+// YouTube: invece di impedire alla pubblicità di caricarsi (YouTube se ne accorge e blocca
+// il video), la lasciamo partire ma resta invisibile e muta e viene saltata all'istante.
+const YOUTUBE_AD_SKIPPER = `(() => {
+  if (window.__neonixYtSkipper) return;
+  window.__neonixYtSkipper = true;
+  // NB: i contenitori delle pubblicità DENTRO il player non vanno nascosti con display:none,
+  // altrimenti YouTube non avvia il video. Lì rendiamo solo trasparente il video dell'annuncio.
+  const css = [
+    '#movie_player.ad-showing video, #movie_player.ad-interrupting video { opacity: 0 !important; }',
+    '#movie_player.ad-showing .ytp-ad-player-overlay-layout, #movie_player.ad-showing .ytp-ad-player-overlay { opacity: 0 !important; }',
+    '#player-ads, ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer,',
+    'ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, #masthead-ad,',
+    'ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer), ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]',
+    '{ display: none !important; }',
+  ].join('\\n');
+  const addStyle = () => {
+    if (document.getElementById('neonix-yt-css')) return;
+    const st = document.createElement('style');
+    st.id = 'neonix-yt-css';
+    st.textContent = css;
+    (document.head || document.documentElement).appendChild(st);
+  };
+  let skipping = false;
+  let wasMuted = false;
+  const SKIP_BUTTONS = '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button[id^="skip-button"]';
+  const tick = () => {
+    if (!document.documentElement) return;
+    addStyle();
+    const player = document.getElementById('movie_player');
+    if (!player) return;
+    const video = player.querySelector('video');
+    const ad = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+    if (ad) {
+      if (!skipping) {
+        skipping = true;
+        wasMuted = video ? video.muted : false;
+      }
+      if (video) {
+        video.muted = true;
+        if (isFinite(video.duration) && video.duration > 0 && video.currentTime < video.duration - 0.1) {
+          video.currentTime = video.duration - 0.05;
+        }
+      }
+      document.querySelectorAll(SKIP_BUTTONS).forEach((b) => { try { b.click(); } catch (e) {} });
+    } else if (skipping) {
+      skipping = false;
+      if (video) video.muted = wasMuted;
+    }
+  };
+  setInterval(tick, 200);
+  const start = () => {
+    const player = document.getElementById('movie_player');
+    if (!player) { setTimeout(start, 300); return; }
+    new MutationObserver(tick).observe(player, { attributes: true, attributeFilter: ['class'] });
+    tick();
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})()`;
+
 // 0) Anti-pubblicità: gli scriptlet (es. quelli che tolgono le pubblicità di YouTube)
 //    devono partire PRIMA degli script del sito, quindi li chiediamo in modo sincrono.
 try {
-  const code = ipcRenderer.sendSync('neonix:scriptlets', location.href);
-  if (code) webFrame.executeJavaScript(code);
+  const res = ipcRenderer.sendSync('neonix:scriptlets', location.href) || {};
+  if (res.code) webFrame.executeJavaScript(res.code);
+  if (res.youtube && window === window.top) webFrame.executeJavaScript(YOUTUBE_AD_SKIPPER);
 } catch { /* pagina speciale o blocco non pronto */ }
 
 // 1) Passkey: alcuni siti chiedono a Windows una passkey appena si apre la pagina, e così

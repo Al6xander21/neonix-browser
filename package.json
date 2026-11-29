@@ -1,6 +1,6 @@
 {
   "name": "neonix-browser",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Neonix — browser gaming con adblock integrato",
   "main": "src/main.js",
   "scripts": {

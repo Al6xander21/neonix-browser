@@ -69,7 +69,10 @@ function shouldFilter(details) {
     if (wc && !wc.isDestroyed()) pageUrl = wc.getURL();
   } catch { /* ignore */ }
   if (details.resourceType === 'mainFrame') pageUrl = details.url;
-  return !(pageUrl && isSiteAllowed(pageUrl));
+  if (!pageUrl) return true;
+  // Su YouTube il filtro di rete fa bloccare il video: lì agisce il "salta pubblicità".
+  if (YOUTUBE_HOSTS.test(hostOf(pageUrl))) return false;
+  return !isSiteAllowed(pageUrl);
 }
 
 function send(channel, ...args) {
@@ -163,6 +166,8 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
     let top = url;
     try { top = event.sender.getURL() || url; } catch { /* ignora */ }
     if (isSiteAllowed(top) || isSiteAllowed(url)) return undefined;
+    // YouTube: le regole cosmetiche generiche nascondono parti del player e bloccano il video.
+    if (YOUTUBE_HOSTS.test(hostOf(top)) || YOUTUBE_HOSTS.test(hostOf(url))) return undefined;
     const parsed = parseDomain(url);
     const firstRun = msg === undefined;
     const { active, styles } = blocker.getCosmeticsFilters({
@@ -202,12 +207,18 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
   send('adblock:status', adblockStatus());
 }
 
+// YouTube riconosce gli scriptlet delle liste e blocca il video ("Hai riscontrato interruzioni?").
+// Lì usiamo invece il "salta pubblicità" di frame-preload.js.
+const YOUTUBE_HOSTS = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i;
+
 function scriptletsFor(url, wc) {
-  if (!blocker || !blockerReady || !settings.get().adblock || !/^https?:/i.test(url)) return '';
+  const none = { code: '', youtube: false };
+  if (!blocker || !blockerReady || !settings.get().adblock || !/^https?:/i.test(url)) return none;
   let top = url;
   try { top = wc.getURL() || url; } catch { /* ignora */ }
-  if (isSiteAllowed(top) || isSiteAllowed(url)) return '';
+  if (isSiteAllowed(top) || isSiteAllowed(url)) return none;
   const parsed = parseDomain(url);
+  if (YOUTUBE_HOSTS.test(parsed.hostname || '')) return { code: '', youtube: true };
   const { active, scripts } = blocker.getCosmeticsFilters({
     url,
     hostname: parsed.hostname || '',
@@ -218,8 +229,8 @@ function scriptletsFor(url, wc) {
     getRulesFromHostname: true,
     getRulesFromDOM: false,
   });
-  if (active === false || !scripts.length) return '';
-  return scripts.map((s) => `try{${s}}catch(e){}`).join('\n');
+  if (active === false || !scripts.length) return none;
+  return { code: scripts.map((s) => `try{${s}}catch(e){}`).join('\n'), youtube: false };
 }
 
 function scheduleBlockedFlush() {
@@ -491,7 +502,7 @@ function registerIpc(ses) {
   // Richiesta sincrona dal preload di ogni pagina/iframe: restituisce gli scriptlet
   // anti-pubblicità da eseguire subito, prima degli script del sito.
   ipcMain.on('neonix:scriptlets', (event, url) => {
-    try { event.returnValue = scriptletsFor(String(url || ''), event.sender); } catch { event.returnValue = ''; }
+    try { event.returnValue = scriptletsFor(String(url || ''), event.sender); } catch { event.returnValue = { code: '', youtube: false }; }
   });
   ipcMain.handle('adblock:status', () => adblockStatus());
   ipcMain.handle('adblock:set-global', (_e, enabled) => {
