@@ -1,21 +1,61 @@
 // Neonix Browser — processo principale (Electron)
 const {
-  app, BrowserWindow, ipcMain, session, Menu, clipboard, shell, webContents, nativeTheme,
+  app, BrowserWindow, ipcMain, session, Menu, clipboard, shell, webContents, nativeTheme, utilityProcess, net,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { ElectronBlocker, adsAndTrackingLists, Request } = require('@ghostery/adblocker-electron');
+const {
+  ElectronBlocker, adsLists, adsAndTrackingLists, fullLists, Request, fetchResources, fromElectronDetails,
+} = require('@ghostery/adblocker-electron');
+const crypto = require('crypto');
 const { parse: parseDomain } = require('tldts-experimental');
 const Store = require('./store');
+const { PICKER_CODE } = require('./picker');
 const { setupUpdater } = require('./updater');
 
 const PARTITION = 'persist:neonix';
 const APP_NAME = 'Neonix';
 const LISTS_MAX_AGE = 3 * 24 * 60 * 60 * 1000; // aggiorna le liste ogni 3 giorni
-const EXTRA_LISTS = [
-  // Lista italiana per i siti in italiano
-  'https://easylist-downloads.adblockplus.org/easylistitaly.txt',
-];
+
+// ------------------------------------------------------------------ liste filtri
+// Gruppi di liste attivabili dal pannello Scudo (EasyList, uBlock Origin, AdGuard).
+const AG = (n) => `https://filters.adtidy.org/extension/ublock/filters/${n}.txt`;
+const pick = (lists, name) => lists.filter((u) => u.endsWith(name));
+const FILTER_GROUPS = {
+  ads: [...adsLists, AG('2_without_easylist'), AG(19)], // pubblicità + popup (EasyList, uBlock, AdGuard Base/Popup)
+  italian: ['https://easylist-downloads.adblockplus.org/easylistitaly.txt'],
+  tracking: [...adsAndTrackingLists.filter((u) => !adsLists.includes(u)), AG(3)], // EasyPrivacy, uBlock Privacy, AdGuard Tracking
+  cookies: [...pick(fullLists, 'easylist-cookie.txt'), ...pick(fullLists, 'annoyances-cookies.txt'), AG(18)],
+  annoyances: [...pick(fullLists, 'annoyances-others.txt'), AG(21), AG(22)], // finestre "iscriviti", chat, widget
+  social: [AG(4)], // pulsanti e widget dei social
+};
+const DEFAULT_FILTERS = { ads: true, italian: true, tracking: true, cookies: false, annoyances: false, social: false };
+const DEFAULT_PRIVACY = { params: true, gpc: true };
+
+function filterChoice() {
+  return { ...DEFAULT_FILTERS, ...(settings.get().filters || {}), ads: true };
+}
+function privacyChoice() {
+  return { ...DEFAULT_PRIVACY, ...(settings.get().privacy || {}) };
+}
+function enabledLists() {
+  const f = filterChoice();
+  return [...new Set(Object.keys(FILTER_GROUPS).filter((k) => f[k]).flatMap((k) => FILTER_GROUPS[k]))];
+}
+
+// Parametri di tracciamento rimossi dagli indirizzi (come la "modalità invisibile" degli adblock).
+const TRACKING_PARAMS = /^(utm_[a-z_]+|fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|twclid|ttclid|igshid|igsh|mc_cid|mc_eid|_hsenc|_hsmi|mkt_tok|vero_id|oly_anon_id|oly_enc_id|rb_clickid|s_cid|wickedid|__s|_openstat|spm|scm)$/i;
+function stripTracking(url) {
+  try {
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol) || !u.search) return null;
+    let changed = false;
+    for (const key of [...u.searchParams.keys()]) {
+      if (TRACKING_PARAMS.test(key)) { u.searchParams.delete(key); changed = true; }
+    }
+    return changed ? u.toString() : null;
+  } catch { return null; }
+}
 
 app.setName(APP_NAME);
 nativeTheme.themeSource = 'dark';
@@ -23,6 +63,14 @@ nativeTheme.themeSource = 'dark';
 // iniettati: è innocuo, quindi non riempiamo il log con questi avvisi.
 process.on('unhandledRejection', (reason) => {
   if (!/Script failed to execute/.test(String(reason))) console.error(reason);
+});
+// Un errore imprevisto in background non deve aprire finestre di errore tecniche:
+// lo registriamo e Neonix continua a funzionare.
+process.on('uncaughtException', (err) => {
+  console.error('Errore imprevisto:', err);
+  try {
+    fs.appendFileSync(path.join(app.getPath('userData'), 'errori.log'), `${new Date().toISOString()} ${err && err.stack ? err.stack : err}\n`);
+  } catch { /* ignora */ }
 });
 // Profilo separato per test/sviluppo, così non si scontra con il Neonix installato.
 if (process.env.NEONIX_PROFILE_DIR) app.setPath('userData', process.env.NEONIX_PROFILE_DIR);
@@ -94,11 +142,19 @@ function isGoogleLogin(url) {
 }
 
 function setupGoogleLogin(ses) {
-  ses.webRequest.onBeforeSendHeaders({ urls: ['https://accounts.google.com/*'] }, (details, callback) => {
+  // Electron accetta un solo gestore per questo evento: qui facciamo sia l'accesso Google
+  // sia il segnale "non tracciarmi" (Global Privacy Control / Do Not Track) dello scudo.
+  ses.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
     const headers = details.requestHeaders;
-    headers['User-Agent'] = FIREFOX_UA;
-    // Firefox non invia i "client hints" di Chromium: li togliamo per coerenza.
-    for (const k of Object.keys(headers)) if (/^sec-ch-ua/i.test(k)) delete headers[k];
+    if (isGoogleLogin(details.url)) {
+      headers['User-Agent'] = FIREFOX_UA;
+      // Firefox non invia i "client hints" di Chromium: li togliamo per coerenza.
+      for (const k of Object.keys(headers)) if (/^sec-ch-ua/i.test(k)) delete headers[k];
+    }
+    if (settings.get().adblock && privacyChoice().gpc) {
+      headers['Sec-GPC'] = '1';
+      headers.DNT = '1';
+    }
     callback({ requestHeaders: headers });
   });
   ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'frame-preload.js') });
@@ -106,37 +162,116 @@ function setupGoogleLogin(ses) {
 
 // ------------------------------------------------------------------ adblock
 
-async function initBlocker(ses, { forceRefresh = false } = {}) {
-  const cacheFile = path.join(app.getPath('userData'), 'adblock-engine.bin');
-  let stale = true;
-  try {
-    stale = Date.now() - fs.statSync(cacheFile).mtimeMs > LISTS_MAX_AGE;
-  } catch { /* nessuna cache */ }
-  if (forceRefresh || stale) {
-    try { fs.unlinkSync(cacheFile); } catch { /* ok */ }
-  }
+let engineFile = null; // cache del motore per l'insieme di liste attivo
+let engineBuilding = false;
+let customEngine = null; // regole personalizzate dell'utente (anche quelle di "Blocca elemento")
 
-  const caching = {
-    path: cacheFile,
-    read: fs.promises.readFile,
-    write: fs.promises.writeFile,
-  };
 
-  let engine;
+
+function rebuildCustomEngine() {
+  const text = (settings.get().customRules || '').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('!')).join('\n');
   try {
-    engine = await ElectronBlocker.fromLists(fetch, [...adsAndTrackingLists, ...EXTRA_LISTS], {
-      enableCompression: true,
-      loadNetworkFilters: true,
-      loadCosmeticFilters: true,
-    }, caching);
+    customEngine = text ? ElectronBlocker.parse(text, { loadNetworkFilters: true, loadCosmeticFilters: true }) : null;
   } catch (err) {
-    console.error('Impossibile scaricare le liste, uso solo quelle principali', err);
+    console.error('Regole personalizzate non valide', err);
+    customEngine = null;
+  }
+}
+
+// Download con la rete di Chromium (net.fetch): il fetch di Node (undici) va in crash con
+// molti file grandi in parallelo ("assert(!this.paused)").
+const netFetch = (url) => net.fetch(url, { bypassCustomProtocolHandlers: true });
+
+// Le liste si scaricano qui (in modo asincrono, la finestra resta libera); se qualcuna non
+// risponde si usano comunque le altre.
+async function downloadLists(lists) {
+  const results = await Promise.allSettled(lists.map(async (u) => {
+    const res = await netFetch(u);
+    if (!res.ok) throw new Error(`${res.status} ${u}`);
+    return res.text();
+  }));
+  const texts = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  return { texts, failed: results.length - texts.length };
+}
+
+// L'analisi delle regole avviene in un processo separato (engine-worker.js): fatta qui
+// bloccherebbe la finestra per oltre un minuto.
+let buildSeq = 0;
+async function buildEngineInWorker(lists) {
+  const { texts, failed } = await downloadLists(lists);
+  if (!texts.length) return { ok: false, error: 'nessuna lista scaricata (offline?)' };
+  let resources = null;
+  try { resources = await fetchResources(netFetch); } catch { /* facoltative */ }
+  const result = await new Promise((resolve) => {
+    let done = false;
+    const finish = (msg) => { if (!done) { done = true; resolve(msg); } };
+    const child = utilityProcess.fork(path.join(__dirname, 'engine-worker.js'), [], { serviceName: 'Neonix filtri' });
+    const timer = setTimeout(() => { finish({ ok: false, error: 'tempo scaduto' }); child.kill(); }, 10 * 60 * 1000);
+    child.once('message', (msg) => { clearTimeout(timer); finish(msg); child.kill(); });
+    child.once('exit', (code) => { clearTimeout(timer); finish({ ok: false, error: `processo terminato (${code})` }); });
+    child.postMessage({ texts, resources });
+  });
+  return { ...result, failed };
+}
+
+async function initBlocker(ses, { forceRefresh = false } = {}) {
+  const seq = ++buildSeq; // se nel frattempo parte un'altra ricostruzione, vince l'ultima
+  engineBuilding = true;
+  send('adblock:status', adblockStatus());
+  rebuildCustomEngine();
+  const dir = app.getPath('userData');
+  const lists = enabledLists();
+  const hash = crypto.createHash('sha1').update(lists.join('\n')).digest('hex').slice(0, 10);
+  const cacheFile = path.join(dir, `adblock-engine-${hash}.bin`);
+  const popupFile = path.join(dir, `popup-hosts-${hash}.json`);
+  let stale = true;
+  try { stale = Date.now() - fs.statSync(cacheFile).mtimeMs > LISTS_MAX_AGE; } catch { /* nessuna cache */ }
+
+  let engine = null;
+  let popupList = null;
+  let fallbackFile = null;
+  if (!forceRefresh && !stale) {
     try {
-      engine = await ElectronBlocker.fromPrebuiltAdsAndTracking(fetch, caching);
-    } catch (err2) {
-      console.error('Adblock non disponibile (offline?)', err2);
-      send('adblock:status', adblockStatus());
-      return;
+      engine = ElectronBlocker.deserialize(await fs.promises.readFile(cacheFile));
+      popupList = JSON.parse(await fs.promises.readFile(popupFile, 'utf8'));
+    } catch { engine = null; }
+  }
+  if (!engine) {
+    const result = await buildEngineInWorker(lists);
+    if (seq !== buildSeq) return; // superata da una ricostruzione più recente
+    if (result.ok) {
+      const bytes = result.engine instanceof Uint8Array ? result.engine : new Uint8Array(result.engine);
+      engine = ElectronBlocker.deserialize(bytes);
+      popupList = result.popupHosts;
+      try {
+        await fs.promises.writeFile(cacheFile, bytes);
+        for (const f of fs.readdirSync(dir)) if (/^popup-hosts.*\.json$/.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch { /* ok */ } }
+        await fs.promises.writeFile(popupFile, JSON.stringify(popupList));
+      } catch (err) { console.error(err); }
+      if (result.failed) console.warn(`${result.failed} liste filtri non raggiungibili`);
+    } else {
+      console.warn('Costruzione filtri non riuscita:', result.error);
+      // Offline: riusa la cache, anche se vecchia o di un altro insieme di liste.
+      // Offline: riusa la cache, anche se vecchia o di un altro insieme di liste.
+      const old = fs.readdirSync(dir).filter((f) => /^adblock-engine.*\.bin$/.test(f)).map((f) => path.join(dir, f));
+      for (const f of old) {
+        try { engine = ElectronBlocker.deserialize(fs.readFileSync(f)); fallbackFile = f; break; } catch { /* prova la prossima */ }
+      }
+      const oldPopup = fs.readdirSync(dir).find((f) => /^popup-hosts.*\.json$/.test(f));
+      if (oldPopup) { try { popupList = JSON.parse(fs.readFileSync(path.join(dir, oldPopup), 'utf8')); } catch { /* ok */ } }
+    }
+  }
+  if (!engine) {
+    engineBuilding = false;
+    console.error('Adblock non disponibile (offline?)');
+    send('adblock:status', adblockStatus());
+    return;
+  }
+  engineFile = fs.existsSync(cacheFile) ? cacheFile : (fallbackFile || engineFile);
+  // Elimina le cache di insiemi di liste non più usati.
+  for (const f of fs.readdirSync(dir)) {
+    if (/^adblock-engine.*\.bin$/.test(f) && path.join(dir, f) !== engineFile) {
+      try { fs.unlinkSync(path.join(dir, f)); } catch { /* in uso */ }
     }
   }
 
@@ -151,6 +286,24 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
   const origCosmetic = blocker.onInjectCosmeticFilters;
   blocker.onBeforeRequest = (details, callback) => {
     if (!shouldFilter(details)) return callback({});
+    // Privacy: toglie i parametri di tracciamento dagli indirizzi delle pagine.
+    if (details.resourceType === 'mainFrame' && details.method === 'GET' && privacyChoice().params) {
+      const clean = stripTracking(details.url);
+      if (clean) {
+        bumpStat('params');
+        return callback({ redirectURL: clean });
+      }
+    }
+    // Regole personalizzate (incluse quelle create con "Blocca elemento").
+    if (customEngine && details.resourceType !== 'mainFrame') {
+      try {
+        const { match } = customEngine.match(fromElectronDetails(details));
+        if (match) {
+          countBlockedFor(details.webContentsId);
+          return callback({ cancel: true });
+        }
+      } catch { /* regola non applicabile */ }
+    }
     return origBefore(details, callback);
   };
   blocker.onHeadersReceived = (details, callback) => {
@@ -170,7 +323,7 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
     if (YOUTUBE_HOSTS.test(hostOf(top)) || YOUTUBE_HOSTS.test(hostOf(url))) return undefined;
     const parsed = parseDomain(url);
     const firstRun = msg === undefined;
-    const { active, styles } = blocker.getCosmeticsFilters({
+    const query = {
       url,
       hostname: parsed.hostname || '',
       domain: parsed.domain || '',
@@ -183,8 +336,15 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
       getRulesFromHostname: firstRun,
       getRulesFromDOM: !firstRun,
       callerContext: { frameId: event.frameId, processId: event.processId, lifecycle: msg?.lifecycle },
-    });
+    };
+    const { active, styles } = blocker.getCosmeticsFilters(query);
     if (active !== false && styles.length > 0) event.sender.insertCSS(styles, { cssOrigin: 'user' });
+    if (customEngine && firstRun) {
+      try {
+        const custom = customEngine.getCosmeticsFilters({ ...query, getBaseRules: true, getRulesFromDOM: false });
+        if (custom.styles.length > 0) event.sender.insertCSS(custom.styles, { cssOrigin: 'user' });
+      } catch { /* regola non applicabile */ }
+    }
     return undefined;
   };
 
@@ -194,23 +354,81 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
 
   blocker.enableBlockingInSession(ses);
   blockerReady = true;
+  if (popupList) popupHosts = new Set(popupList);
+  engineBuilding = false;
   send('adblock:status', adblockStatus());
-  loadPopupHosts(forceRefresh).catch((err) => console.error('Regole popup non caricate', err));
 }
 
 // YouTube riconosce gli scriptlet delle liste e blocca il video ("Hai riscontrato interruzioni?").
 // Lì usiamo invece il "salta pubblicità" di frame-preload.js.
 const YOUTUBE_HOSTS = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i;
 
+// ------------------------------------------------------------------ statistiche
+const today = () => new Date().toISOString().slice(0, 10);
+
+function statsObj() {
+  const s = settings.get();
+  if (!s.stats || typeof s.stats !== 'object') s.stats = { days: {}, sites: {}, popups: 0, params: 0 };
+  return s.stats;
+}
+
+function bumpStat(kind) {
+  const st = statsObj();
+  st[kind] = (st[kind] || 0) + 1;
+  settings.save();
+}
+
 function countBlockedFor(tabId) {
   const s = settings.get();
   s.blockedTotal = (s.blockedTotal || 0) + 1;
-  settings.save();
+  const st = statsObj();
+  const d = today();
+  st.days[d] = (st.days[d] || 0) + 1;
   if (tabId !== undefined && tabId !== -1) {
     tabBlocked.set(tabId, (tabBlocked.get(tabId) || 0) + 1);
     pendingBlockedNotify.add(tabId);
+    try {
+      const host = hostOf(webContents.fromId(tabId)?.getURL() || '');
+      if (host) st.sites[host] = (st.sites[host] || 0) + 1;
+    } catch { /* scheda chiusa */ }
   }
+  settings.save();
   scheduleBlockedFlush();
+}
+
+// "Blocca elemento": l'utente sceglie un elemento della pagina, che diventa una regola
+// personalizzata "sito##selettore" (nascosto subito e anche nelle visite successive).
+async function pickElement(contents) {
+  let selector = null;
+  try { selector = await contents.executeJavaScript(PICKER_CODE, true); } catch { return; }
+  if (!selector || contents.isDestroyed()) return;
+  const host = hostOf(contents.getURL());
+  if (!host) return;
+  const rule = `${host}##${selector}`;
+  const s = settings.get();
+  const lines = (s.customRules || '').split('\n').filter((l) => l.trim());
+  if (!lines.includes(rule)) lines.push(rule);
+  s.customRules = lines.join('\n');
+  settings.save();
+  rebuildCustomEngine();
+  try { contents.insertCSS(`${selector} { display: none !important; }`, { cssOrigin: 'user' }); } catch { /* ignora */ }
+  contents.hostWebContents?.send('shield:element-blocked', { host, selector });
+  send('adblock:status', adblockStatus());
+}
+
+function statsSummary() {
+  const st = statsObj();
+  // Tiene solo gli ultimi 30 giorni e i 100 siti con più blocchi.
+  const days = Object.keys(st.days).sort();
+  for (const d of days.slice(0, Math.max(0, days.length - 30))) delete st.days[d];
+  const sites = Object.entries(st.sites).sort((a, b) => b[1] - a[1]);
+  if (sites.length > 100) st.sites = Object.fromEntries(sites.slice(0, 100));
+  const last7 = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 864e5).toISOString().slice(0, 10);
+    last7.push({ day: d, count: st.days[d] || 0 });
+  }
+  return { today: st.days[today()] || 0, popups: st.popups || 0, params: st.params || 0, last7, topSites: sites.slice(0, 5) };
 }
 
 // ------------------------------------------------------------------ blocco popup
@@ -220,34 +438,7 @@ let popupHosts = new Set();
 const AD_CLICK_HOSTS = /(^|\.)(googleadservices\.com|doubleclick\.net|googlesyndication\.com|adservice\.google\.[a-z.]+|ad\.doubleclick\.net)$/i;
 const AD_CLICK_PATH = /\/pagead\/|\/aclk\?|[?&]adurl=/i;
 
-async function loadPopupHosts(forceRefresh = false) {
-  const file = path.join(app.getPath('userData'), 'popup-hosts.json');
-  let stale = true;
-  try { stale = Date.now() - fs.statSync(file).mtimeMs > LISTS_MAX_AGE; } catch { /* nessun file */ }
-  if (!forceRefresh && !stale) {
-    try { popupHosts = new Set(JSON.parse(fs.readFileSync(file, 'utf8'))); return; } catch { /* rigenera */ }
-  }
-  const hosts = new Set();
-  const lists = [...adsAndTrackingLists, ...EXTRA_LISTS];
-  await Promise.all(lists.map(async (listUrl) => {
-    try {
-      const text = await (await fetch(listUrl)).text();
-      for (const line of text.split('\n')) {
-        // es. ||dominio-pubblicita.com^$popup   oppure  ||dominio.com^$popup,third-party
-        const m = /^\|\|([a-z0-9.-]+\.[a-z]{2,})\^?\$([^#\s]+)$/i.exec(line.trim());
-        if (!m) continue;
-        const opts = m[2].split(',');
-        if (opts.includes('popup') && !opts.some((o) => o.startsWith('domain=') || o.startsWith('~') || o === 'badfilter')) {
-          hosts.add(m[1].toLowerCase());
-        }
-      }
-    } catch { /* lista non raggiungibile: si usano le altre */ }
-  }));
-  if (hosts.size) {
-    popupHosts = hosts;
-    fs.writeFileSync(file, JSON.stringify([...hosts]));
-  }
-}
+// I domini delle regole "$popup" li estrae engine-worker.js insieme al motore.
 
 function hostMatches(set, hostname) {
   let h = hostname.toLowerCase();
@@ -309,15 +500,19 @@ function scheduleBlockedFlush() {
 function adblockStatus() {
   const s = settings.get();
   let listsDate = null;
-  try {
-    listsDate = fs.statSync(path.join(app.getPath('userData'), 'adblock-engine.bin')).mtimeMs;
-  } catch { /* ok */ }
+  try { if (engineFile) listsDate = fs.statSync(engineFile).mtimeMs; } catch { /* ok */ }
   return {
     enabled: s.adblock,
     ready: blockerReady,
+    building: engineBuilding,
     total: s.blockedTotal || 0,
     whitelist: s.whitelist,
     listsDate,
+    filters: filterChoice(),
+    privacy: privacyChoice(),
+    stats: statsSummary(),
+    customRules: s.customRules || '',
+    popupRules: popupHosts.size,
   };
 }
 
@@ -478,6 +673,7 @@ function setupGuestContents(contents) {
       try { opener = contents.getURL(); } catch { /* ignora */ }
       if (isAdPopup(url, opener)) {
         countBlockedFor(contents.id);
+        bumpStat('popups');
         host()?.send('popup:blocked', { url });
       } else {
         host()?.send('tabs:open', { url, background: disposition === 'background-tab' });
@@ -549,6 +745,7 @@ function setupGuestContents(contents) {
       { label: 'Avanti', enabled: contents.navigationHistory.canGoForward(), click: () => contents.navigationHistory.goForward() },
       { label: 'Ricarica', click: () => contents.reload() },
       { type: 'separator' },
+      { label: 'Blocca elemento…', click: () => pickElement(contents) },
       { label: 'Ispeziona', click: () => contents.inspectElement(p.x, p.y) },
     );
     Menu.buildFromTemplate(t).popup();
@@ -595,10 +792,45 @@ function registerIpc(ses) {
   ipcMain.handle('adblock:tab-count', (_e, wcId) => tabBlocked.get(wcId) || 0);
   ipcMain.handle('adblock:reset-tab', (_e, wcId) => { tabBlocked.set(wcId, 0); return 0; });
   ipcMain.handle('adblock:update-lists', async () => {
-    blockerReady = false;
-    send('adblock:status', adblockStatus());
     await initBlocker(ses, { forceRefresh: true });
     return adblockStatus();
+  });
+  // Pannello Scudo: liste attive, privacy, regole personalizzate, statistiche.
+  ipcMain.handle('shield:set-filters', async (_e, patch) => {
+    const s = settings.get();
+    s.filters = { ...filterChoice(), ...patch, ads: true };
+    settings.save();
+    initBlocker(ses).catch((err) => console.error(err)); // ricostruisce in background
+    return adblockStatus();
+  });
+  ipcMain.handle('shield:set-privacy', (_e, patch) => {
+    const s = settings.get();
+    s.privacy = { ...privacyChoice(), ...patch };
+    settings.save();
+    const st = adblockStatus();
+    send('adblock:status', st);
+    return st;
+  });
+  ipcMain.handle('shield:set-custom', (_e, text) => {
+    settings.get().customRules = String(text || '').slice(0, 200000);
+    settings.save();
+    rebuildCustomEngine();
+    const st = adblockStatus();
+    send('adblock:status', st);
+    return st;
+  });
+  ipcMain.handle('shield:reset-stats', () => {
+    const s = settings.get();
+    s.stats = { days: {}, sites: {}, popups: 0, params: 0 };
+    s.blockedTotal = 0;
+    settings.save();
+    const st = adblockStatus();
+    send('adblock:status', st);
+    return st;
+  });
+  ipcMain.handle('shield:pick', (_e, wcId) => {
+    const wc = webContents.fromId(wcId);
+    if (wc && !wc.isDestroyed()) pickElement(wc);
   });
 
   ipcMain.handle('bookmarks:get', () => bookmarks.get());

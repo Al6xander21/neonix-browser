@@ -10,6 +10,7 @@ const { execFileSync } = require('child_process');
 
 exports.default = async function vmpSign(context) {
   if (context.electronPlatformName !== 'win32') return;
+  if (process.env.NEONIX_SKIP_VMP) { console.log('Firma VMP saltata (NEONIX_SKIP_VMP, solo per prove locali).'); return; }
   const python = process.platform === 'win32' ? 'py' : 'python3';
   try {
     execFileSync(python, ['-m', 'castlabs_evs.vmp', 'sign-pkg', context.appOutDir], { stdio: 'inherit' });

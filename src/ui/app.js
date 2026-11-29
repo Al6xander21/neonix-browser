@@ -864,6 +864,7 @@ function renderAppMenu() {
     menuItem('code', 'Strumenti per sviluppatori', { act: 'devtools', kbd: 'F12', disabled: !hasPage }),
     SEP,
     menuItem(shield.enabled ? 'shield' : 'shield-off', 'Scudo anti‑pubblicità', { act: 'shield', kbd: shield.enabled ? 'Attivo' : 'Spento' }),
+    menuItem('search', 'Blocca elemento nella pagina', { act: 'pick-element', disabled: !hasPage }),
     menuItem('gear', 'Opzioni', { act: 'settings' }),
   ].join('');
 }
@@ -928,6 +929,16 @@ function renderPanel() {
   if (currentPanel === 'bookmarks') renderBookmarksPanel(body);
   else if (currentPanel === 'history') renderHistoryPanel(body);
   else if (currentPanel === 'downloads') renderDownloadsPanel(body);
+  else if (currentPanel === 'shield') {
+    renderShieldPanel(body);
+    // Statistiche fresche (i blocchi arrivano di continuo, lo stato completo solo a richiesta).
+    clearTimeout(renderPanel.shieldTimer);
+    renderPanel.shieldTimer = setTimeout(() => api.adblock.status().then((st) => {
+      const changed = JSON.stringify(st.stats) !== JSON.stringify(shield.stats) || st.total !== shield.total;
+      shield = st;
+      if (changed && currentPanel === 'shield' && document.activeElement?.id !== 'sh-rules') renderShieldPanel(body);
+    }), 50);
+  }
   else if (currentPanel === 'settings') renderSettingsPanel(body);
 }
 
@@ -1022,19 +1033,141 @@ async function renderDownloadsPanel(body) {
   }));
 }
 
+// ------------------------------------------------------------------ pannello Scudo
+
+const FILTER_INFO = [
+  ['ads', 'Pubblicità e popup', 'EasyList, uBlock Origin, AdGuard Base e Popup', true],
+  ['italian', 'Siti italiani', 'EasyList Italia'],
+  ['tracking', 'Tracciamento', 'EasyPrivacy, uBlock Privacy, AdGuard Tracking'],
+  ['cookies', 'Avvisi sui cookie', 'Nasconde i banner dei cookie (su pochi siti può bloccare i contenuti)'],
+  ['annoyances', 'Fastidi', 'Finestre "iscriviti", chat e widget invadenti'],
+  ['social', 'Social', 'Pulsanti e widget di Facebook, X e altri social'],
+];
+let customDraft = null; // testo delle regole non ancora salvato
+
+function renderShieldPanel(body) {
+  const st = shield.stats || { today: 0, popups: 0, params: 0, last7: [], topSites: [] };
+  const f = shield.filters || {};
+  const pv = shield.privacy || {};
+  const max = Math.max(1, ...(st.last7 || []).map((d) => d.count));
+  const bars = (st.last7 || []).map((d) => {
+    const label = new Date(d.day + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'short' }).slice(0, 3);
+    return `<div class="sh-bar" title="${esc(d.day)}: ${fmtNum(d.count)}"><span style="height:${Math.max(3, (d.count / max) * 100)}%"></span><em>${esc(label)}</em></div>`;
+  }).join('');
+  const sites = (st.topSites || []).map(([h, n]) => `<div class="sh-site"><span>${esc(h)}</span><b>${fmtNum(n)}</b></div>`).join('')
+    || '<div class="p-sub" style="padding:4px 2px">Ancora nessun dato.</div>';
+  const filters = FILTER_INFO.map(([k, title, sub, locked]) => `
+    <div class="set-row"><div><div class="p-title">${esc(title)}</div><div class="p-sub">${esc(sub)}</div></div>
+      <label class="switch"><input type="checkbox" data-filter="${k}" ${f[k] ? 'checked' : ''} ${locked ? 'disabled' : ''}><span></span></label></div>`).join('');
+  const wl = shield.whitelist.length
+    ? shield.whitelist.map((h) => `<div class="wl-item"><span>${esc(h)}</span><button class="icon-btn small" data-wl="${esc(h)}" title="Riattiva il blocco">${icon('close')}</button></div>`).join('')
+    : '<div class="p-sub" style="margin-top:6px">Nessun sito escluso. Per escluderne uno usa il lucchetto nella barra degli indirizzi.</div>';
+  const rules = customDraft ?? shield.customRules ?? '';
+  const ruleCount = rules.split('\n').filter((l) => l.trim() && !l.trim().startsWith('!')).length;
+  const listInfo = shield.building ? 'Aggiornamento filtri in corso…'
+    : `${shield.listsDate ? `Filtri del ${new Date(shield.listsDate).toLocaleDateString('it-IT')}` : 'Filtri non ancora scaricati'} · ${fmtNum(shield.popupRules || 0)} regole anti-popup`;
+  const scroll = body.scrollTop;
+  body.innerHTML = `<div>
+    <div class="sh-hero ${shield.enabled ? 'on' : ''}">
+      ${icon(shield.enabled ? 'shield' : 'shield-off')}
+      <div><div class="sh-title">${shield.enabled ? 'Protezione attiva' : 'Protezione disattivata'}</div>
+      <div class="p-sub">${shield.enabled ? 'Pubblicità, popup e tracker vengono bloccati' : 'Le pubblicità non vengono bloccate'}</div></div>
+      <label class="switch big"><input type="checkbox" id="sh-global" ${shield.enabled ? 'checked' : ''}><span></span></label>
+    </div>
+    <div class="sh-stats">
+      <div><b>${fmtNum(st.today)}</b><span>bloccati oggi</span></div>
+      <div><b>${fmtNum(shield.total)}</b><span>in totale</span></div>
+      <div><b>${fmtNum(st.popups)}</b><span>popup fermati</span></div>
+      <div><b>${fmtNum(st.params)}</b><span>link ripuliti</span></div>
+    </div>
+    <div class="sh-chart">${bars}</div>
+    <div class="p-group">Siti con più blocchi</div>
+    <div class="sh-sites">${sites}</div>
+
+    <div class="p-group">Filtri</div>
+    ${filters}
+    <div class="sh-foot"><span>${esc(listInfo)}</span><button class="link-btn" id="sh-update" ${shield.building ? 'disabled' : ''}>Aggiorna filtri</button></div>
+
+    <div class="p-group">Privacy</div>
+    <div class="set-row"><div><div class="p-title">Ripulisci i link</div><div class="p-sub">Toglie dagli indirizzi i codici di tracciamento (utm, fbclid, gclid…)</div></div>
+      <label class="switch"><input type="checkbox" data-privacy="params" ${pv.params ? 'checked' : ''}><span></span></label></div>
+    <div class="set-row"><div><div class="p-title">Chiedi di non essere tracciato</div><div class="p-sub">Invia ai siti i segnali Global Privacy Control e Do Not Track</div></div>
+      <label class="switch"><input type="checkbox" data-privacy="gpc" ${pv.gpc ? 'checked' : ''}><span></span></label></div>
+
+    <div class="p-group">Regole personalizzate</div>
+    <div class="set-row" style="display:block">
+      <div class="p-sub" style="margin-bottom:8px">Una regola per riga, stesso formato di AdGuard e uBlock. Es. <code>||pubblicita.it^</code> blocca un dominio, <code>sito.it##.banner</code> nasconde un elemento.</div>
+      <textarea id="sh-rules" spellcheck="false" placeholder="! Le righe che iniziano con ! sono commenti&#10;||esempio-pubblicita.com^&#10;sito.it##.banner-laterale">${esc(rules)}</textarea>
+      <div class="sh-rule-actions">
+        <span class="p-sub">${fmtNum(ruleCount)} regole</span>
+        <button class="btn" id="sh-pick">${icon('search')}Blocca elemento</button>
+        <button class="btn primary" id="sh-save" ${customDraft === null ? 'disabled' : ''}>Salva</button>
+      </div>
+    </div>
+
+    <div class="p-group">Siti esclusi</div>
+    <div class="set-row" style="display:block">${wl}</div>
+    <div class="p-actions" style="margin-top:14px"><button class="btn danger" id="sh-reset">Azzera statistiche</button></div>
+  </div>`;
+  body.scrollTop = scroll;
+
+  body.querySelector('#sh-global').addEventListener('change', (e) => setGlobalShield(e.target.checked));
+  body.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('change', async () => {
+    shield = await api.adblock.setFilters({ [el.dataset.filter]: el.checked });
+    toast('Aggiorno i filtri… ci vuole qualche secondo');
+    renderPanel();
+  }));
+  body.querySelectorAll('[data-privacy]').forEach((el) => el.addEventListener('change', async () => {
+    shield = await api.adblock.setPrivacy({ [el.dataset.privacy]: el.checked });
+    renderPanel();
+  }));
+  body.querySelector('#sh-update').addEventListener('click', async () => {
+    shield.building = true; renderPanel();
+    shield = await api.adblock.updateLists();
+    toast(shield.ready ? 'Filtri aggiornati' : 'Aggiornamento non riuscito');
+    renderPanel();
+  });
+  const ta = body.querySelector('#sh-rules');
+  ta.addEventListener('input', () => {
+    customDraft = ta.value;
+    body.querySelector('#sh-save').disabled = false;
+  });
+  body.querySelector('#sh-save').addEventListener('click', async () => {
+    shield = await api.adblock.setCustom(customDraft ?? ta.value);
+    customDraft = null;
+    toast('Regole salvate: valgono dalla prossima pagina che apri');
+    renderPanel();
+  });
+  body.querySelector('#sh-pick').addEventListener('click', () => startPicker());
+  body.querySelectorAll('[data-wl]').forEach((el) => el.addEventListener('click', async () => {
+    shield = await api.adblock.setSite(el.dataset.wl, true);
+    updateShield(); renderPanel();
+  }));
+  body.querySelector('#sh-reset').addEventListener('click', async () => {
+    if (!confirm('Azzerare le statistiche dello scudo?')) return;
+    shield = await api.adblock.resetStats();
+    updateShield(); renderPanel();
+  });
+}
+
+function startPicker() {
+  const t = activeTab();
+  if (!t?.webview || !t.wcId) { toast('Apri prima un sito'); return; }
+  closePanel();
+  closePops();
+  t.webview.focus();
+  api.adblock.pick(t.wcId);
+}
+
 function renderSettingsPanel(body) {
   const engOpts = Object.entries(ENGINES).map(([k, v]) => `<option value="${k}" ${settings.searchEngine === k ? 'selected' : ''}>${v.name}</option>`).join('');
   const sw = Object.entries(ACCENTS).map(([k, [c1, c2]]) => `<button class="swatch ${settings.accent === k ? 'sel' : ''}" data-accent="${k}" title="${ACCENT_NAMES[k]}"
      style="background:${k === 'rgb' ? 'conic-gradient(red,yellow,lime,cyan,blue,magenta,red)' : `linear-gradient(135deg,${c1},${c2})`}"></button>`).join('');
-  const wl = shield.whitelist.length
-    ? shield.whitelist.map((h) => `<div class="wl-item"><span>${esc(h)}</span><button class="icon-btn small" data-wl="${esc(h)}" title="Riattiva il blocco">${icon('close')}</button></div>`).join('')
-    : '<div class="p-sub" style="margin-top:6px">Nessun sito escluso.</div>';
   const scroll = body.scrollTop;
   body.innerHTML = `<div>
     <div class="p-group">Blocco pubblicità</div>
-    <div class="set-row"><div><div class="p-title">Blocca pubblicità e tracker</div><div class="p-sub">Liste EasyList, EasyList Italia, uBlock e EasyPrivacy</div></div>
-      <label class="switch"><input type="checkbox" id="set-adblock" ${shield.enabled ? 'checked' : ''}><span></span></label></div>
-    <div class="set-row" style="display:block"><div class="p-title">Siti in cui il blocco è disattivato</div>${wl}</div>
+    <div class="set-row"><div><div class="p-title">Scudo anti-pubblicità</div><div class="p-sub">Filtri, privacy, regole personalizzate e statistiche</div></div>
+      <button class="btn" id="set-shield">Apri</button></div>
     <div class="p-group">Aspetto</div>
     <div class="set-row" style="display:block"><div class="p-title" style="margin-bottom:10px">Colore neon</div><div class="swatches">${sw}</div></div>
     <div class="set-row"><div class="p-title">Mostra barra dei preferiti</div>
@@ -1059,11 +1192,7 @@ function renderSettingsPanel(body) {
     </div></div>`;
   body.scrollTop = scroll;
   body.querySelector('#upd-action').addEventListener('click', () => (updateState.status === 'ready' ? installUpdate() : api.update.check()));
-  body.querySelector('#set-adblock').addEventListener('change', (e) => setGlobalShield(e.target.checked));
-  body.querySelectorAll('[data-wl]').forEach((el) => el.addEventListener('click', async () => {
-    shield = await api.adblock.setSite(el.dataset.wl, true);
-    updateShield(); renderPanel();
-  }));
+  body.querySelector('#set-shield').addEventListener('click', () => openPanel('shield'));
   body.querySelectorAll('[data-accent]').forEach((el) => el.addEventListener('click', () => saveSetting({ accent: el.dataset.accent })));
   body.querySelector('#set-bbar').addEventListener('change', (e) => saveSetting({ showBookmarksBar: e.target.checked }));
   body.querySelector('#set-anim').addEventListener('change', (e) => saveSetting({ animations: e.target.checked }));
@@ -1180,7 +1309,8 @@ function runShortcut(name) {
     case 'history': openPanel('history'); break;
     case 'downloads': $('#btn-downloads').classList.remove('done'); openPanel('downloads'); break;
     case 'settings': openPanel('settings'); break;
-    case 'shield': toggleShieldPop(); break;
+    case 'shield': openPanel('shield'); break;
+    case 'pick-element': startPicker(); break;
     case 'install-update': installUpdate(); break;
     case 'next-tab': case 'prev-tab': {
       const i = tabs.findIndex((x) => x.id === activeId);
@@ -1310,15 +1440,7 @@ function bindUi() {
   // Popover scudo
   $('#sp-global').addEventListener('change', (e) => setGlobalShield(e.target.checked));
   $('#sp-site').addEventListener('change', (e) => setSiteShield(hostOf(activeTab()?.url || ''), e.target.checked));
-  $('#sp-update').addEventListener('click', async (e) => {
-    e.target.disabled = true;
-    e.target.textContent = 'Aggiorno…';
-    shield = await api.adblock.updateLists();
-    e.target.disabled = false;
-    e.target.textContent = 'Aggiorna liste';
-    renderShieldPop();
-    toast(shield.ready ? 'Liste filtri aggiornate' : 'Aggiornamento non riuscito');
-  });
+  $('#sp-open').addEventListener('click', () => openPanel('shield'));
 
   // Trova
   $('#find-input').addEventListener('input', (e) => {
@@ -1358,7 +1480,13 @@ function bindUi() {
   api.win.onFullscreen((on) => document.body.classList.toggle('fullscreen', on));
   api.settings.onChange((s) => { settings = s; applySettings(); });
   api.bookmarks.onChange((list) => { bookmarks = list; renderBookmarksBar(); updateStar(); });
-  api.adblock.onStatus((st) => { shield = st; updateShield(); });
+  api.adblock.onStatus((st) => {
+    shield = st;
+    updateShield();
+    // Aggiorna il pannello Scudo, ma non mentre si sta scrivendo nelle regole.
+    if (currentPanel === 'shield' && document.activeElement?.id !== 'sh-rules') renderPanel();
+  });
+  api.adblock.onElementBlocked(({ host }) => toast(`🛡 Elemento bloccato su ${host}. Puoi annullare dal pannello Scudo → Regole personalizzate`));
   api.adblock.onBlocked(({ perTab, total }) => {
     shield.total = total;
     let bumped = false;

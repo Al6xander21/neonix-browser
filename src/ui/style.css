@@ -419,7 +419,7 @@ body.fullscreen #titlebar, body.fullscreen #toolbar, body.fullscreen #bookmarks-
 #scrim { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, .35); opacity: 0; pointer-events: none; transition: opacity var(--slow); }
 #scrim.open { opacity: 1; pointer-events: auto; }
 #panel {
-  position: fixed; z-index: 70; top: 52px; right: 8px; bottom: 8px; width: 400px; max-width: calc(100vw - 16px);
+  position: fixed; z-index: 70; top: 52px; right: 8px; bottom: 8px; width: 440px; max-width: calc(100vw - 16px);
   background: var(--popover); border: 1px solid var(--line-2); border-radius: 16px; box-shadow: 0 24px 64px rgba(0, 0, 0, .55);
   display: flex; flex-direction: column; overflow: hidden;
   transform: translateX(calc(100% + 16px)); visibility: hidden; transition: transform var(--slow) var(--ease-out), visibility 0s var(--slow);
@@ -486,3 +486,36 @@ body.fullscreen #titlebar, body.fullscreen #toolbar, body.fullscreen #bookmarks-
   opacity: 0; transform: translate(-50%, 12px) scale(.98); transition: opacity var(--med), transform var(--slow) var(--ease-out);
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* ---------------------------------------------------------- pannello Scudo */
+.sh-hero { display: flex; align-items: center; gap: 12px; padding: 14px; border-radius: 14px; background: var(--surface); }
+.sh-hero > svg { width: 34px; height: 34px; color: var(--text-3); transition: color var(--med), filter var(--med); }
+.sh-hero.on > svg { color: var(--a1); filter: drop-shadow(0 0 8px color-mix(in srgb, var(--a1) 55%, transparent)); }
+.sh-hero > div { flex: 1; }
+.sh-title { font-weight: 700; font-size: 14.5px; }
+.sh-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+.sh-stats > div { background: var(--surface); border-radius: 12px; padding: 10px 8px; display: flex; flex-direction: column; min-width: 0; }
+.sh-stats b { font-family: var(--font-brand); font-size: 17px; font-variant-numeric: tabular-nums; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sh-stats span { color: var(--text-3); font-size: 11px; }
+.sh-chart { display: flex; align-items: flex-end; gap: 6px; height: 86px; margin-top: 8px; padding: 10px 10px 4px; background: var(--surface); border-radius: 12px; }
+.sh-bar { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; }
+.sh-bar span { width: 100%; max-width: 26px; border-radius: 4px 4px 2px 2px; background: var(--grad); opacity: .85; transition: height var(--slow) var(--ease-out); }
+.sh-bar:hover span { opacity: 1; box-shadow: var(--glow); }
+.sh-bar em { font-style: normal; font-size: 10.5px; color: var(--text-3); text-transform: capitalize; }
+.sh-sites { background: var(--surface); border-radius: 12px; padding: 6px 12px; }
+.sh-site { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.sh-site:last-child { border-bottom: 0; }
+.sh-site span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-site b { color: var(--a1); font-variant-numeric: tabular-nums; }
+.sh-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--text-3); font-size: 11.5px; padding: 2px 4px 0; }
+#sh-rules {
+  width: 100%; min-height: 120px; resize: vertical; border: 0; outline: none; border-radius: 10px; padding: 10px 12px;
+  background: var(--surface-2); color: var(--text); font: 12px/1.5 "Cascadia Code", Consolas, monospace; user-select: text;
+  transition: box-shadow var(--med);
+}
+#sh-rules:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--a1) 55%, transparent); }
+#sh-rules::placeholder { color: var(--text-3); }
+.sh-rule-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.sh-rule-actions .p-sub { margin-right: auto; }
+.set-row code { background: var(--surface-2); padding: 1px 5px; border-radius: 5px; font-size: 11.5px; color: var(--text); }
+.switch input:disabled + span { opacity: .55; }
