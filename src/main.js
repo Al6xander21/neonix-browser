@@ -281,11 +281,11 @@ function createWindow() {
     y: s.bounds?.y,
     minWidth: 640,
     minHeight: 420,
-    backgroundColor: '#07070d',
+    backgroundColor: '#07070c',
     title: APP_NAME,
     icon: path.join(__dirname, '..', 'build', 'icon.png'),
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#07070d', symbolColor: '#e8e8ff', height: 40 },
+    titleBarOverlay: { color: '#07070c', symbolColor: '#c9c9de', height: 42 },
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -563,7 +563,7 @@ function registerIpc(ses) {
     if (mainWindow) mainWindow.setFullScreen(!mainWindow.isFullScreen());
   });
   ipcMain.handle('window:set-overlay', (_e, color) => {
-    try { mainWindow?.setTitleBarOverlay({ color, symbolColor: '#e8e8ff', height: 40 }); } catch { /* ignore */ }
+    try { mainWindow?.setTitleBarOverlay({ color, symbolColor: '#c9c9de', height: 42 }); } catch { /* ignore */ }
   });
   ipcMain.handle('app:initial-urls', () => process.argv.slice(1).filter((a) => /^https?:\/\//i.test(a)));
   ipcMain.handle('app:version', () => app.getVersion());
