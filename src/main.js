@@ -709,7 +709,23 @@ app.on('web-contents-created', (_e, contents) => {
   if (contents.getType() === 'webview') setupGuestContents(contents);
 });
 
-app.whenReady().then(() => {
+// Widevine (DRM per Prime Video, Netflix, Disney+...): disponibile con Electron di castlabs.
+// Al primo avvio il modulo viene scaricato; aspettiamo al massimo qualche secondo.
+async function widevineReady() {
+  const { components } = require('electron');
+  if (!components || typeof components.whenReady !== 'function') return 'non disponibile';
+  try {
+    await Promise.race([components.whenReady(), new Promise((r) => setTimeout(r, 10000))]);
+    return JSON.stringify(components.status());
+  } catch (err) {
+    console.error('Widevine non pronto', err);
+    return 'errore';
+  }
+}
+
+app.whenReady().then(async () => {
+  const widevine = await widevineReady();
+  if (process.env.NEONIX_DEBUG) console.log('Widevine:', widevine);
   const dir = app.getPath('userData');
   settings = new Store(dir, 'settings', {
     adblock: true,
@@ -733,7 +749,7 @@ app.whenReady().then(() => {
   app.userAgentFallback = cleanUserAgent(app.userAgentFallback);
   ses.setPermissionRequestHandler((_wc, permission, callback) => {
     // Permessi comuni consentiti; quelli più sensibili sono negati.
-    const ok = ['fullscreen', 'clipboard-sanitized-write', 'notifications', 'media', 'pointerLock', 'display-capture'];
+    const ok = ['fullscreen', 'clipboard-sanitized-write', 'notifications', 'media', 'pointerLock', 'display-capture', 'mediaKeySystem'];
     callback(ok.includes(permission));
   });
 

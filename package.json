@@ -1,6 +1,6 @@
 {
   "name": "neonix-browser",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Neonix — browser gaming con adblock integrato",
   "main": "src/main.js",
   "scripts": {
@@ -21,7 +21,7 @@
     "tldts-experimental": "^7.6.3"
   },
   "devDependencies": {
-    "electron": "^45.5.0",
+    "electron": "github:castlabs/electron-releases#v45.2.1+wvcus",
     "electron-builder": "^26.18.0"
   },
   "productName": "Neonix",
@@ -77,6 +77,11 @@
         "repo": "neonix-browser",
         "releaseType": "release"
       }
-    ]
+    ],
+    "electronVersion": "45.2.1+wvcus",
+    "electronDownload": {
+      "mirror": "https://github.com/castlabs/electron-releases/releases/download/"
+    },
+    "afterPack": "scripts/vmp-sign.js"
   }
 }
