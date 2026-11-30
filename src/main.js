@@ -622,7 +622,16 @@ function createWindow() {
   mainWindow.on('enter-html-full-screen', () => send('window:fullscreen', true));
   mainWindow.on('leave-html-full-screen', () => send('window:fullscreen', false));
   mainWindow.on('enter-full-screen', () => send('window:fullscreen', true));
-  mainWindow.on('leave-full-screen', () => send('window:fullscreen', false));
+  mainWindow.on('leave-full-screen', () => {
+    send('window:fullscreen', false);
+    // Uscita dallo schermo intero della finestra (Esc, F11) mentre un video era a schermo
+    // intero: facciamo uscire anche il video, così la pagina non resta "incastrata".
+    if (videoFullscreen && !videoFullscreen.isDestroyed()) {
+      const wc = videoFullscreen;
+      videoFullscreen = null;
+      wc.executeJavaScript('document.fullscreenElement && document.exitFullscreen()', true).catch(() => {});
+    }
+  });
   mainWindow.on('closed', () => { mainWindow = null; });
 
   // Sicurezza: le pagine web nelle schede non hanno mai accesso a Node.
@@ -663,8 +672,27 @@ function shortcutFor(input) {
   return null;
 }
 
+// Video a schermo intero (es. YouTube): la finestra deve passare a schermo intero VERO,
+// altrimenti la barra delle applicazioni di Windows resta sopra il video.
+let videoFullscreen = null; // webContents della pagina con il video a schermo intero
+let windowWasFullscreen = false; // la finestra era già a schermo intero (F11) prima del video?
+
 function setupGuestContents(contents) {
   const host = () => contents.hostWebContents;
+
+  contents.on('enter-html-full-screen', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    videoFullscreen = contents;
+    windowWasFullscreen = mainWindow.isFullScreen();
+    if (!windowWasFullscreen) mainWindow.setFullScreen(true);
+    send('window:fullscreen', true);
+  });
+  contents.on('leave-html-full-screen', () => {
+    if (videoFullscreen !== contents) return;
+    videoFullscreen = null;
+    if (mainWindow && !mainWindow.isDestroyed() && !windowWasFullscreen && mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+    send('window:fullscreen', windowWasFullscreen);
+  });
 
   // target=_blank e window.open → nuova scheda
   contents.setWindowOpenHandler(({ url, disposition }) => {
