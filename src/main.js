@@ -621,9 +621,24 @@ function createWindow() {
   mainWindow.on('move', saveBounds);
   mainWindow.on('enter-html-full-screen', () => send('window:fullscreen', true));
   mainWindow.on('leave-html-full-screen', () => send('window:fullscreen', false));
-  mainWindow.on('enter-full-screen', () => send('window:fullscreen', true));
+  // Schermo intero e barra delle applicazioni: Windows rimette la barra sopra il video appena
+  // un'altra finestra prende il primo piano anche per un attimo (notifiche, finestre che
+  // lampeggiano) e la toglie solo al clic. Finché Neonix è a schermo intero ED è la finestra
+  // attiva resta "sopra tutto"; quando passi a un'altra app si abbassa subito.
+  const keepAboveTaskbar = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const top = mainWindow.isFullScreen() && mainWindow.isFocused();
+    if (mainWindow.isAlwaysOnTop() !== top) mainWindow.setAlwaysOnTop(top, 'screen-saver');
+  };
+  mainWindow.on('focus', keepAboveTaskbar);
+  mainWindow.on('blur', keepAboveTaskbar);
+  mainWindow.on('enter-full-screen', () => {
+    send('window:fullscreen', true);
+    setTimeout(() => { if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.focus(); keepAboveTaskbar(); } }, 50);
+  });
   mainWindow.on('leave-full-screen', () => {
     send('window:fullscreen', false);
+    keepAboveTaskbar(); // fuori dallo schermo intero non deve più stare "sopra tutto"
     // Uscita dallo schermo intero della finestra (Esc, F11) mentre un video era a schermo
     // intero: facciamo uscire anche il video, così la pagina non resta "incastrata".
     if (videoFullscreen && !videoFullscreen.isDestroyed()) {

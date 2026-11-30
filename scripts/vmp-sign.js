@@ -13,7 +13,7 @@ exports.default = async function vmpSign(context) {
   if (process.env.NEONIX_SKIP_VMP) { console.log('Firma VMP saltata (NEONIX_SKIP_VMP, solo per prove locali).'); return; }
   const python = process.platform === 'win32' ? 'py' : 'python3';
   try {
-    execFileSync(python, ['-m', 'castlabs_evs.vmp', 'sign-pkg', context.appOutDir], { stdio: 'inherit' });
+    execFileSync(python, ['-m', 'castlabs_evs.vmp', 'sign-pkg', context.appOutDir], { stdio: 'inherit', windowsHide: true });
   } catch (err) {
     console.warn('\n⚠ Firma VMP non eseguita (strumento castlabs-evs o account EVS non configurati).');
     console.warn('  L\'app funziona, ma Netflix/Prime Video potrebbero rifiutare i contenuti protetti.');
@@ -22,7 +22,7 @@ exports.default = async function vmpSign(context) {
   }
   // La firma è stata fatta: se poi non risulta valida, meglio fermare tutto che pubblicare un'app difettosa.
   try {
-    execFileSync(python, ['-m', 'castlabs_evs.vmp', 'verify-pkg', context.appOutDir], { stdio: 'inherit' });
+    execFileSync(python, ['-m', 'castlabs_evs.vmp', 'verify-pkg', context.appOutDir], { stdio: 'inherit', windowsHide: true });
   } catch (err) {
     throw new Error('Firma VMP non valida dopo la firma: pubblicazione interrotta.');
   }

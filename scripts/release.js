@@ -12,8 +12,8 @@ const root = path.join(__dirname, '..');
 const pkgFile = path.join(root, 'package.json');
 const REPO_NAME = 'neonix-browser';
 
-const run = (cmd, opts = {}) => execSync(cmd, { cwd: root, stdio: 'inherit', ...opts });
-const out = (cmd) => execSync(cmd, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+const run = (cmd, opts = {}) => execSync(cmd, { cwd: root, stdio: 'inherit', windowsHide: true, ...opts });
+const out = (cmd) => execSync(cmd, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).toString().trim();
 const fail = (msg) => { console.error(`\n✖ ${msg}\n`); process.exit(1); };
 
 // 1. GitHub CLI e accesso
