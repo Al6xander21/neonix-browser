@@ -1,6 +1,7 @@
 // Neonix Browser — processo principale (Electron)
 const {
   app, BrowserWindow, ipcMain, session, Menu, clipboard, shell, webContents, nativeTheme, utilityProcess, net,
+  dialog, nativeImage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -800,12 +801,65 @@ function setupGuestContents(contents) {
 function registerIpc(ses) {
   ipcMain.handle('settings:get', () => settings.get());
   ipcMain.handle('settings:set', (_e, patch) => {
-    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations'];
+    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab'];
     const s = settings.get();
     for (const key of allowed) if (key in patch) s[key] = patch[key];
     settings.save();
     send('settings:changed', s);
     return s;
+  });
+
+  // Sfondo personale della pagina Nuova scheda: l'immagine scelta viene ridimensionata e
+  // salvata nel profilo (file a parte, così le impostazioni restano leggere).
+  const bgFile = () => path.join(app.getPath('userData'), 'newtab-sfondo.txt');
+  ipcMain.handle('newtab:get-bg', () => { try { return fs.readFileSync(bgFile(), 'utf8'); } catch { return null; } });
+  ipcMain.handle('newtab:pick-bg', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Scegli un\'immagine di sfondo',
+      properties: ['openFile'],
+      filters: [{ name: 'Immagini', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'] }],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    let img = nativeImage.createFromPath(res.filePaths[0]);
+    if (img.isEmpty()) return { error: 'Formato immagine non supportato' };
+    const { width } = img.getSize();
+    if (width > 2560) img = img.resize({ width: 2560, quality: 'best' });
+    const dataUrl = `data:image/jpeg;base64,${img.toJPEG(88).toString('base64')}`;
+    fs.writeFileSync(bgFile(), dataUrl);
+    return dataUrl;
+  });
+  ipcMain.handle('newtab:clear-bg', () => { try { fs.unlinkSync(bgFile()); } catch { /* già assente */ } return true; });
+
+  // Icona migliore di un sito per le scorciatoie: legge la pagina iniziale del sito e sceglie
+  // l'icona più grande che dichiara (apple-touch-icon, icon con "sizes", SVG).
+  const iconCache = new Map();
+  ipcMain.handle('newtab:icon', async (_e, origin) => {
+    let o;
+    try { o = new URL(origin).origin; } catch { return null; }
+    if (!/^https?:/.test(o)) return null;
+    if (iconCache.has(o)) return iconCache.get(o);
+    let best = null;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 6000);
+      const res = await net.fetch(`${o}/`, { signal: ctrl.signal, headers: { 'User-Agent': cleanUserAgent(app.userAgentFallback) } });
+      clearTimeout(timer);
+      const html = (await res.text()).slice(0, 400000);
+      let bestScore = -1;
+      for (const [tag] of html.matchAll(/<link\b[^>]*>/gi)) {
+        const attr = (name) => (new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, 'i').exec(tag) || [])[1] || '';
+        const rel = attr('rel').toLowerCase();
+        const href = attr('href');
+        if (!href || !/\bicon\b/.test(rel) || /mask-icon/.test(rel)) continue;
+        const size = Math.max(0, ...(attr('sizes').match(/\d+/g) || ['0']).map(Number));
+        let score = size || 16;
+        if (/apple-touch-icon/.test(rel)) score = Math.max(score, 180);
+        if (/\.svg(\?|$)/i.test(href) || /svg/.test(attr('type'))) score = Math.max(score, 200);
+        if (score > bestScore) { bestScore = score; best = new URL(href, res.url || `${o}/`).toString(); }
+      }
+    } catch { /* sito non raggiungibile: resta l'iniziale */ }
+    iconCache.set(o, best);
+    return best;
   });
 
   // Richiesta sincrona dal preload di ogni pagina/iframe: restituisce gli scriptlet

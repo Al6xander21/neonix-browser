@@ -10,6 +10,7 @@ const on = (ch) => (cb) => {
 
 contextBridge.exposeInMainWorld('neonix', {
   settings: { get: invoke('settings:get'), set: invoke('settings:set'), onChange: on('settings:changed') },
+  newtab: { getBg: invoke('newtab:get-bg'), pickBg: invoke('newtab:pick-bg'), clearBg: invoke('newtab:clear-bg'), icon: invoke('newtab:icon') },
   adblock: {
     status: invoke('adblock:status'),
     setGlobal: invoke('adblock:set-global'),

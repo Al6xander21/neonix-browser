@@ -226,6 +226,7 @@ function bindWebview(tab, wv) {
   });
   wv.addEventListener('page-favicon-updated', (e) => {
     tab.favicon = e.favicons?.[0] || '';
+    if (tab.favicon) faviconByHost.set(hostOf(tab.url), tab.favicon); // icona per le scorciatoie
     api.history.update(tab.url, { favicon: tab.favicon });
     renderTabs();
   });
@@ -878,23 +879,307 @@ function toggleAppMenu() {
 
 // ------------------------------------------------------------------ nuova scheda
 
-function renderNewTab() {
+// Personalizzazione (salvata in settings.newtab), come la pagina Nuova scheda di Chrome.
+const NT_MAX_SHORTCUTS = 10;
+const NT_COLORS = ['#0b0b12', '#101a2b', '#1a1026', '#0f1f1a', '#2a1212', '#1f1f1f'];
+const NT_DEFAULTS = {
+  mode: 'custom', // 'custom' = le mie scorciatoie, 'top' = siti più visitati
+  hidden: [], // siti nascosti dai "più visitati"
+  show: { shortcuts: true, logo: true, clock: true, stats: true },
+  bg: 'neonix', // 'neonix' | 'color' | 'image'
+  bgColor: '#101a2b',
+  glow: true,
+};
+
+function ntCfg() {
+  const c = settings.newtab || {};
+  const shortcuts = Array.isArray(c.shortcuts) ? c.shortcuts
+    : (bookmarks.length ? bookmarks.slice(0, 8).map((b) => ({ title: b.title, url: b.url })) : DEFAULT_TILES);
+  return { ...NT_DEFAULTS, ...c, shortcuts, show: { ...NT_DEFAULTS.show, ...(c.show || {}) }, hidden: c.hidden || [] };
+}
+
+async function saveNt(patch) {
+  settings = await api.settings.set({ newtab: { ...ntCfg(), ...patch } });
+  if (activeTab()?.url === NEWTAB) renderNewTab();
+}
+
+// Icone vere dei siti: prima quella vista visitando il sito (cronologia/preferiti), poi
+// l'icona ad alta risoluzione del sito e infine la sua favicon. Vengono chieste al sito
+// stesso, senza servizi di terzi.
+const faviconByHost = new Map();
+async function refreshFaviconMap() {
+  try {
+    const hist = await api.history.get('', 1500);
+    for (const h of [...hist].reverse()) if (h.favicon) faviconByHost.set(hostOf(h.url), h.favicon);
+  } catch { /* nessuna cronologia */ }
+  for (const b of bookmarks) if (b.favicon) faviconByHost.set(hostOf(b.url), b.favicon);
+}
+// Ordine: icona grande standard, icona più grande dichiarata dal sito ("resolve:", letta
+// dal processo principale), icona vista visitando il sito, favicon classica.
+function iconCandidates(url) {
+  try {
+    const u = new URL(url);
+    return [`${u.origin}/apple-touch-icon.png`, `resolve:${u.origin}`, faviconByHost.get(hostOf(url)), `${u.origin}/favicon.ico`].filter(Boolean);
+  } catch { return []; }
+}
+async function nextIcon(img) {
+  const alts = (img.dataset.alt || '').split('|').filter(Boolean);
+  while (alts.length) {
+    const next = alts.shift();
+    img.dataset.alt = alts.join('|');
+    if (!next.startsWith('resolve:')) { img.src = next; return; }
+    const found = await api.newtab.icon(next.slice(8)).catch(() => null);
+    if (found) { img.src = found; return; }
+  }
+  // Finite le alternative: meglio un'icona piccola trovata prima che nessuna icona.
+  if (img.dataset.fallback && !img.dataset.final) { img.dataset.final = '1'; img.src = img.dataset.fallback; return; }
+  const span = document.createElement('span');
+  span.className = 't-letter';
+  span.textContent = img.dataset.letter || '?';
+  img.replaceWith(span);
+}
+// Se un'icona non si carica si prova la successiva; finite le alternative resta l'iniziale.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (img instanceof HTMLImageElement && img.classList.contains('t-img')) nextIcon(img);
+}, true);
+// Icone vuote o troppo piccole (sgranate): si prova un'alternativa migliore, tenendo questa di riserva.
+document.addEventListener('load', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains('t-img') || img.dataset.final) return;
+  if (img.naturalWidth < 8) { nextIcon(img); return; }
+  if (img.naturalWidth < 32 && img.dataset.alt) { img.dataset.fallback = img.src; nextIcon(img); }
+}, true);
+
+async function topSites(cfg) {
+  const hist = await api.history.get('', 3000);
+  const byHost = new Map();
+  for (const h of hist) {
+    const host = hostOf(h.url);
+    if (!host || cfg.hidden.includes(host) || /(^|\.)google\.[a-z.]+$/.test(host) && /\/search/.test(h.url)) continue;
+    const cur = byHost.get(host) || { host, count: 0, title: '', url: '' };
+    cur.count += 1;
+    if (!cur.url) { cur.url = new URL(h.url).origin; cur.title = (h.title || host).split(/ [-–|·] /)[0].slice(0, 40); }
+    byHost.set(host, cur);
+  }
+  const list = [...byHost.values()].sort((a, b) => b.count - a.count).map((x) => ({ title: x.title || x.host, url: x.url }));
+  return list.length ? list : DEFAULT_TILES;
+}
+
+let ntBgCache; // immagine di sfondo personale (data URL), letta una volta sola
+let ntRenderSeq = 0;
+
+async function renderNewTab() {
+  const seq = ++ntRenderSeq;
+  const cfg = ntCfg();
+  const nt = $('#newtab');
   $('#nt-engine').textContent = engine().name;
   $('#nt-input').placeholder = `Cerca con ${engine().name} o digita un URL`;
-  const list = (bookmarks.length ? bookmarks : DEFAULT_TILES).slice(0, 10);
-  $('#nt-tiles').innerHTML = list.map((b, i) => {
-    const letter = esc((b.title || hostOf(b.url) || '?').trim()[0]?.toUpperCase() || '?');
-    const [c1, c2] = Object.values(ACCENTS)[i % 6];
-    return `<button class="tile" data-url="${esc(b.url)}" title="${esc(b.url)}">
-      <span class="t-ico" style="${b.favicon ? '' : `background:linear-gradient(135deg,${c1}40,${c2}40)`}">${b.favicon ? favImg(b.favicon) : letter}</span>
-      <span class="t-name">${esc(b.title || hostOf(b.url))}</span></button>`;
-  }).join('');
-  $('#nt-tiles').querySelectorAll('.tile').forEach((el) => {
-    el.addEventListener('click', (e) => (e.ctrlKey ? createTab(el.dataset.url, { background: true, afterActive: true }) : navigate(el.dataset.url)));
-    el.addEventListener('auxclick', (e) => { if (e.button === 1) createTab(el.dataset.url, { background: true, afterActive: true }); });
-  });
+  nt.classList.toggle('no-logo', !cfg.show.logo);
+  nt.classList.toggle('no-clock', !cfg.show.clock);
+  nt.classList.toggle('no-stats', !cfg.show.stats);
+  nt.classList.toggle('no-glow', !cfg.glow);
+  nt.dataset.bg = cfg.bg;
+  nt.style.setProperty('--nt-color', cfg.bgColor);
+  if (cfg.bg === 'image' && ntBgCache === undefined) ntBgCache = await api.newtab.getBg();
+  $('#nt-photo').style.backgroundImage = cfg.bg === 'image' && ntBgCache ? `url("${ntBgCache}")` : '';
   $('#nt-blocked').textContent = fmtNum(shield.total);
   updateClock();
+
+  const box = $('#nt-tiles');
+  box.hidden = !cfg.show.shortcuts;
+  if (!cfg.show.shortcuts) return;
+  if (!faviconByHost.size) await refreshFaviconMap();
+  const list = (cfg.mode === 'top' ? await topSites(cfg) : cfg.shortcuts).slice(0, NT_MAX_SHORTCUTS);
+  if (seq !== ntRenderSeq) return; // nel frattempo è partito un rendering più recente
+  const tiles = list.map((sc, i) => {
+    const letter = esc((sc.title || hostOf(sc.url) || '?').trim()[0]?.toUpperCase() || '?');
+    const [first, ...alts] = iconCandidates(sc.url);
+    const ico = first
+      ? `<img class="t-img" src="${esc(first)}" data-alt="${esc(alts.join('|'))}" data-letter="${letter}" alt="">`
+      : `<span class="t-letter">${letter}</span>`;
+    return `<div class="tile" data-i="${i}" data-url="${esc(sc.url)}" title="${esc(sc.title)}\n${esc(sc.url)}">
+      <button class="t-main"><span class="t-ico">${ico}</span><span class="t-name">${esc(sc.title || hostOf(sc.url))}</span></button>
+      <button class="t-more" title="${cfg.mode === 'custom' ? 'Modifica scorciatoia' : 'Altre azioni'}">${icon('dots')}</button>
+    </div>`;
+  });
+  if (cfg.mode === 'custom' && list.length < NT_MAX_SHORTCUTS) {
+    tiles.push(`<div class="tile add"><button class="t-main" id="nt-add"><span class="t-ico">${icon('plus')}</span><span class="t-name">Aggiungi</span></button></div>`);
+  }
+  box.innerHTML = tiles.join('');
+  box.querySelectorAll('.tile[data-url]').forEach((el) => {
+    const url = el.dataset.url;
+    const i = Number(el.dataset.i);
+    const main = el.querySelector('.t-main');
+    main.addEventListener('click', (e) => (e.ctrlKey ? createTab(url, { background: true, afterActive: true }) : navigate(url)));
+    main.addEventListener('auxclick', (e) => { if (e.button === 1) createTab(url, { background: true, afterActive: true }); });
+    const more = (x, y) => openTileMenu(i, url, cfg.mode, x, y);
+    el.querySelector('.t-more').addEventListener('click', (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); more(r.left, r.bottom + 4); });
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); more(e.clientX, e.clientY); });
+  });
+  box.querySelector('#nt-add')?.addEventListener('click', () => editShortcut(-1));
+}
+
+function openTileMenu(i, url, mode, x, y) {
+  const menu = $('#tile-menu');
+  menu.innerHTML = mode === 'custom'
+    ? [menuItem('edit', 'Modifica scorciatoia', { act: 'edit' }), menuItem('tab', 'Apri in una nuova scheda', { act: 'newtab' }), SEP, menuItem('close', 'Rimuovi', { act: 'remove' })].join('')
+    : [menuItem('tab', 'Apri in una nuova scheda', { act: 'newtab' }), menuItem('close', 'Non mostrare questo sito', { act: 'hide' })].join('');
+  menu.onclick = async (e) => {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    menu.classList.remove('open');
+    const cfg = ntCfg();
+    if (b.dataset.act === 'edit') editShortcut(i);
+    else if (b.dataset.act === 'newtab') createTab(url, { background: true, afterActive: true });
+    else if (b.dataset.act === 'remove') {
+      const removed = cfg.shortcuts[i];
+      await saveNt({ shortcuts: cfg.shortcuts.filter((_, k) => k !== i) });
+      toast(`Scorciatoia "${removed?.title || ''}" rimossa`);
+    } else if (b.dataset.act === 'hide') {
+      await saveNt({ hidden: [...cfg.hidden, hostOf(url)] });
+    }
+  };
+  openPop(menu, { x, y, align: 'left' });
+}
+
+// ------------------------------------------------------------------ finestre di dialogo
+
+function openModal(html, bind) {
+  const modal = $('#modal');
+  modal.innerHTML = html;
+  $('#modal-scrim').classList.add('open');
+  modal.classList.add('open');
+  bind?.(modal);
+  modal.querySelector('input:not([type=checkbox]):not([type=radio]):not([type=color])')?.focus();
+}
+function closeModal() {
+  $('#modal').classList.remove('open');
+  $('#modal-scrim').classList.remove('open');
+}
+
+function normalizeShortcutUrl(text) {
+  const t = text.trim();
+  if (!t) return null;
+  const withScheme = /^[a-z]+:\/\//i.test(t) ? t : `https://${t}`;
+  try { const u = new URL(withScheme); return /^https?:$/.test(u.protocol) && u.hostname.includes('.') ? u.toString() : null; } catch { return null; }
+}
+
+function editShortcut(index) {
+  const cfg = ntCfg();
+  const editing = index >= 0;
+  const sc = editing ? cfg.shortcuts[index] : { title: '', url: '' };
+  openModal(`
+    <h3>${editing ? 'Modifica scorciatoia' : 'Aggiungi scorciatoia'}</h3>
+    <label class="m-field"><span>Nome</span><input id="sc-name" type="text" value="${esc(sc.title)}" placeholder="Es. YouTube" maxlength="40"></label>
+    <label class="m-field"><span>URL</span><input id="sc-url" type="text" value="${esc(sc.url)}" placeholder="Es. youtube.com"></label>
+    <div class="m-error" id="sc-err"></div>
+    <div class="m-actions">
+      ${editing ? '<button class="btn danger" id="sc-del">Rimuovi</button>' : ''}
+      <span class="m-spacer"></span>
+      <button class="btn" id="sc-cancel">Annulla</button>
+      <button class="btn primary" id="sc-save">Fine</button>
+    </div>`, (m) => {
+    const save = async () => {
+      const url = normalizeShortcutUrl(m.querySelector('#sc-url').value);
+      if (!url) { m.querySelector('#sc-err').textContent = 'Inserisci un indirizzo valido, ad esempio youtube.com'; return; }
+      const title = m.querySelector('#sc-name').value.trim() || hostOf(url) || url;
+      const list = [...ntCfg().shortcuts];
+      if (editing) list[index] = { title, url }; else list.push({ title, url });
+      closeModal();
+      await saveNt({ shortcuts: list.slice(0, NT_MAX_SHORTCUTS), mode: 'custom' });
+    };
+    m.querySelector('#sc-save').addEventListener('click', save);
+    m.querySelector('#sc-cancel').addEventListener('click', closeModal);
+    m.querySelectorAll('input').forEach((inp) => inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); }));
+    m.querySelector('#sc-del')?.addEventListener('click', async () => {
+      closeModal();
+      await saveNt({ shortcuts: ntCfg().shortcuts.filter((_, k) => k !== index) });
+    });
+  });
+}
+
+function openCustomize() {
+  const cfg = ntCfg();
+  const colorSw = NT_COLORS.map((c) => `<button class="swatch ${cfg.bg === 'color' && cfg.bgColor === c ? 'sel' : ''}" data-color="${c}" style="background:${c}" title="${c}"></button>`).join('');
+  const accentSw = Object.entries(ACCENTS).map(([k, [c1, c2]]) => `<button class="swatch ${settings.accent === k ? 'sel' : ''}" data-accent="${k}" title="${ACCENT_NAMES[k]}"
+     style="background:${k === 'rgb' ? 'conic-gradient(red,yellow,lime,cyan,blue,magenta,red)' : `linear-gradient(135deg,${c1},${c2})`}"></button>`).join('');
+  const sw = (id, on, title, sub = '') => `<div class="m-row"><div><div class="p-title">${title}</div>${sub ? `<div class="p-sub">${sub}</div>` : ''}</div>
+    <label class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span></span></label></div>`;
+  openModal(`
+    <h3>Personalizza Nuova scheda</h3>
+    <div class="m-scroll">
+      <div class="p-group">Sfondo</div>
+      <div class="bg-choices">
+        <button class="bg-choice ${cfg.bg === 'neonix' ? 'sel' : ''}" data-bg="neonix"><span class="bg-prev neonix"></span>Neonix</button>
+        <button class="bg-choice ${cfg.bg === 'color' ? 'sel' : ''}" data-bg="color"><span class="bg-prev" style="background:${cfg.bgColor}"></span>Tinta unita</button>
+        <button class="bg-choice ${cfg.bg === 'image' ? 'sel' : ''}" data-bg="image"><span class="bg-prev img" style="${ntBgCache ? `background-image:url('${ntBgCache}')` : ''}">${ntBgCache ? '' : icon('image')}</span>La tua immagine</button>
+      </div>
+      ${cfg.bg === 'color' ? `<div class="m-row"><div class="p-title">Colore</div><div class="swatches">${colorSw}<label class="swatch custom" title="Scegli un colore"><input type="color" id="nt-color" value="${cfg.bgColor}"></label></div></div>` : ''}
+      ${cfg.bg === 'image' ? `<div class="m-row"><div class="p-title">Immagine</div><div style="display:flex;gap:8px"><button class="btn" id="nt-pick">${icon('image')}${ntBgCache ? 'Cambia' : 'Carica'} immagine</button>${ntBgCache ? '<button class="btn danger" id="nt-unpick">Rimuovi</button>' : ''}</div></div>` : ''}
+      ${cfg.bg === 'neonix' ? sw('nt-glow', cfg.glow, 'Luci animate', 'Bagliori neon che si muovono lentamente') : ''}
+
+      <div class="p-group">Scorciatoie</div>
+      <div class="m-radio">
+        <label><input type="radio" name="nt-mode" value="custom" ${cfg.mode === 'custom' ? 'checked' : ''}><span><b>Le mie scorciatoie</b><em>Scegli tu i siti, con Aggiungi e ⋮</em></span></label>
+        <label><input type="radio" name="nt-mode" value="top" ${cfg.mode === 'top' ? 'checked' : ''}><span><b>Siti più visitati</b><em>Scelti in automatico dalla cronologia</em></span></label>
+      </div>
+      ${sw('nt-show-sc', cfg.show.shortcuts, 'Mostra scorciatoie')}
+      ${cfg.hidden.length ? `<div class="m-row"><div class="p-sub">${cfg.hidden.length} siti nascosti dai più visitati</div><button class="link-btn" id="nt-unhide">Mostrali di nuovo</button></div>` : ''}
+
+      <div class="p-group">Elementi della pagina</div>
+      ${sw('nt-show-logo', cfg.show.logo, 'Logo Neonix')}
+      ${sw('nt-show-clock', cfg.show.clock, 'Data e ora')}
+      ${sw('nt-show-stats', cfg.show.stats, 'Contatore dello scudo')}
+
+      <div class="p-group">Colore neon</div>
+      <div class="swatches" style="padding:2px 4px 6px">${accentSw}</div>
+    </div>
+    <div class="m-actions">
+      <button class="link-btn" id="nt-reset">Ripristina predefiniti</button>
+      <span class="m-spacer"></span>
+      <button class="btn primary" id="nt-done">Fine</button>
+    </div>`, (m) => {
+    const apply = async (patch) => { await saveNt(patch); openCustomize(); };
+    m.querySelectorAll('[data-bg]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.dataset.bg === 'image' && !ntBgCache) {
+        const img = await api.newtab.pickBg();
+        if (!img) return;
+        if (img.error) { toast(img.error); return; }
+        ntBgCache = img;
+      }
+      apply({ bg: b.dataset.bg });
+    }));
+    m.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => apply({ bg: 'color', bgColor: b.dataset.color })));
+    m.querySelector('#nt-color')?.addEventListener('change', (e) => apply({ bg: 'color', bgColor: e.target.value }));
+    m.querySelector('#nt-pick')?.addEventListener('click', async () => {
+      const img = await api.newtab.pickBg();
+      if (!img) return;
+      if (img.error) { toast(img.error); return; }
+      ntBgCache = img;
+      apply({ bg: 'image' });
+    });
+    m.querySelector('#nt-unpick')?.addEventListener('click', async () => { await api.newtab.clearBg(); ntBgCache = null; apply({ bg: 'neonix' }); });
+    m.querySelector('#nt-glow')?.addEventListener('change', (e) => apply({ glow: e.target.checked }));
+    m.querySelectorAll('input[name="nt-mode"]').forEach((r) => r.addEventListener('change', () => apply({ mode: r.value })));
+    const showKey = { 'nt-show-sc': 'shortcuts', 'nt-show-logo': 'logo', 'nt-show-clock': 'clock', 'nt-show-stats': 'stats' };
+    for (const [id, key] of Object.entries(showKey)) {
+      m.querySelector(`#${id}`)?.addEventListener('change', (e) => apply({ show: { ...ntCfg().show, [key]: e.target.checked } }));
+    }
+    m.querySelector('#nt-unhide')?.addEventListener('click', () => apply({ hidden: [] }));
+    m.querySelectorAll('[data-accent]').forEach((b) => b.addEventListener('click', async () => { await saveSetting({ accent: b.dataset.accent }); openCustomize(); }));
+    m.querySelector('#nt-reset').addEventListener('click', async () => {
+      if (!confirm('Ripristinare la pagina Nuova scheda com\'era all\'inizio? Le tue scorciatoie verranno sostituite da quelle predefinite.')) return;
+      settings = await api.settings.set({ newtab: { ...NT_DEFAULTS, shortcuts: DEFAULT_TILES } });
+      renderNewTab();
+      openCustomize();
+    });
+    m.querySelector('#nt-done').addEventListener('click', closeModal);
+  });
+  // Mantiene la posizione di scorrimento quando il pannello si ridisegna.
+  const sc = $('#modal .m-scroll');
+  if (sc && openCustomize.scroll) sc.scrollTop = openCustomize.scroll;
+  sc?.addEventListener('scroll', () => { openCustomize.scroll = sc.scrollTop; });
 }
 
 function updateClock() {
@@ -1355,6 +1640,8 @@ function shortcutFromEvent(e) {
 
 function bindUi() {
   $('#btn-newtab').addEventListener('click', () => createTab(NEWTAB));
+  $('#nt-customize').addEventListener('click', () => { openCustomize.scroll = 0; openCustomize(); });
+  $('#modal-scrim').addEventListener('click', closeModal);
   $('#titlebar').addEventListener('dblclick', (e) => { if (e.target.id === 'tabs' || e.target.id === 'tabstrip') createTab(NEWTAB); });
   $('#btn-back').addEventListener('click', () => {
     const t = activeTab();
@@ -1459,6 +1746,7 @@ function bindUi() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if ($('#modal').classList.contains('open')) { closeModal(); return; }
       if (document.querySelector('.popover.open')) { closePops(); return; }
       if ($('#panel').classList.contains('open')) closePanel();
     }
