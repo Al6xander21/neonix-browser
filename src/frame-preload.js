@@ -68,12 +68,14 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   };
   const ALL_VARIANTS = location.pathname.startsWith('/embed/') ? ['channel', 'eafg'] : ['channel', 'oaeb', 'eafg'];
   let variants = ALL_VARIANTS.slice();
+  let lastSent = null; // variante usata nell'ultima richiesta del video fatta da noi
   const applyVariant = (body) => {
     const v = variants[0];
     if (!v || isPremium()) return;
     const client = body.context && body.context.client;
     if (!client) return;
     if (v === 'channel' && (client.clientName === 'WEB' || client.clientName === 'WEB_EMBEDDED_PLAYER')) client.clientScreen = 'CHANNEL';
+    lastSent = v;
     if (v === 'oaeb') body.params = 'oAEBogYBLg';
     if (v === 'eafg') body.params = 'eAFgAQ';
     const cpc = body.playbackContext && body.playbackContext.contentPlaybackContext;
@@ -104,11 +106,23 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   let lastVideo = '';
   let retries = 0;
   let stallSince = 0;
+  let cooldownUntil = 0;
+  let enforcementSeen = false;
+  const setHideError = (on) => { try { document.documentElement.classList.toggle('neonix-yt-unblock', on); } catch (e) {} };
+  const currentVideoId = () => new URLSearchParams(location.search).get('v') || (location.pathname.startsWith('/embed/') ? location.pathname.split('/')[2] : '') || '';
   const reloadWithNextVariant = (player, resp) => {
-    const vid = resp && resp.videoDetails && resp.videoDetails.videoId;
-    if (!vid || retries >= ALL_VARIANTS.length + 1) return;
+    // Nella risposta di blocco a volte manca videoDetails: l'ID si prende dall'indirizzo.
+    const vid = (resp && resp.videoDetails && resp.videoDetails.videoId) || currentVideoId();
+    if (!vid || retries >= ALL_VARIANTS.length * 2) return;
     retries++;
-    variants = variants.slice(1);
+    // La prima risposta (già nella pagina) non ha usato nessuna variante: si prova la prima.
+    // Se invece era già stata usata la variante corrente, si passa alla successiva.
+    if (lastSent && lastSent === variants[0]) {
+      variants = variants.slice(1);
+      if (!variants.length) variants = ALL_VARIANTS.slice(); // si ricomincia il giro
+    }
+    lastSent = null;
+    cooldownUntil = Date.now() + 3000;
     const qs = new URLSearchParams(location.search);
     const start = (resp.playerConfig && resp.playerConfig.playbackStartConfig && resp.playerConfig.playbackStartConfig.startSeconds) || parseInt(qs.get('t'), 10) || 0;
     stallSince = 0;
@@ -122,8 +136,9 @@ const YOUTUBE_AD_SKIPPER = `(() => {
     if (!player || !player.getPlayerResponse) return;
     let resp, stats, prog;
     try { resp = player.getPlayerResponse(); stats = player.getStatsForNerds && player.getStatsForNerds(); prog = player.getProgressState && player.getProgressState(); } catch (e) { return; }
-    const vid = new URLSearchParams(location.search).get('v') || location.pathname.split('/')[2] || '';
+    const vid = currentVideoId();
     if (vid !== lastVideo) { lastVideo = vid; retries = 0; stallSince = 0; if (!variants.length) variants = ALL_VARIANTS.slice(); }
+    if (Date.now() < cooldownUntil) return;
     // Pubblicità "cucite" dentro il video (SSAP): si salta alla fine del pezzo.
     if (stats && typeof stats.debug_info === 'string' && stats.debug_info.startsWith('SSAP, AD')) {
       if (prog && prog.duration > 0) try { player.seekTo(prog.duration); } catch (e) {}
@@ -134,9 +149,16 @@ const YOUTUBE_AD_SKIPPER = `(() => {
     const es = ps.errorScreen;
     const runs = es ? nativeStringify((es.playerErrorMessageRenderer && es.playerErrorMessageRenderer.subreason && es.playerErrorMessageRenderer.subreason.runs)
       || (es.playerInterstitialRenderer && es.playerInterstitialRenderer.content)) || '' : '';
-    const enforced = ps.status === 'UNPLAYABLE' && !(es && es.playerErrorMessageRenderer && es.playerErrorMessageRenderer.playerCaptchaViewModel)
-      && runs.includes('support.google.com/youtube/answer/3037019');
-    if (enforced) { reloadWithNextVariant(player, resp); return; }
+    const enforced = (ps.status === 'UNPLAYABLE' || ps.status === 'ERROR')
+      && !(es && es.playerErrorMessageRenderer && es.playerErrorMessageRenderer.playerCaptchaViewModel)
+      && (!!(es && es.enforcementMessageViewModel) || runs.includes('support.google.com/youtube/answer/3037019'));
+    if (enforced) { enforcementSeen = true; setHideError(true); reloadWithNextVariant(player, resp); return; }
+    if (ps.status === 'OK') {
+      // Il video ora va: togliamo la schermata di blocco rimasta sopra al player.
+      const flexy = document.querySelector('ytd-watch-flexy[player-unavailable]');
+      if (flexy) flexy.removeAttribute('player-unavailable');
+      if (enforcementSeen) setHideError(true);
+    } else if (ps.status) setHideError(false);
     // Video fermo senza immagine (0x0) e senza buffer: YouTube l'ha bloccato in silenzio.
     const stuck = stats && stats.buffer_health_seconds === '0.00 s' && stats.resolution === '0x0'
       && player.getPlayerState && player.getPlayerState() === 3;
@@ -169,6 +191,9 @@ const YOUTUBE_AD_SKIPPER = `(() => {
     'ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),',
     '#toast:has(> #text-container > yt-formatted-string#text.yt-notification-action-renderer)',
     '{ display: none !important; }',
+    // Mentre Neonix aggira il blocco (e dopo), la schermata d'errore non si vede e il player sì.
+    'html.neonix-yt-unblock ytd-watch-flexy #error-screen, html.neonix-yt-unblock .ytdMiniplayerPlayerContainerPlayabilityError { display: none !important; }',
+    'html.neonix-yt-unblock ytd-watch-flexy :is(#player-container-outer, #cinematics-container, #ytd-player, #ytd-player > #container) { visibility: visible !important; }',
   ].join('\\n');
   const addStyle = () => {
     if (document.getElementById('neonix-yt-css')) return;
