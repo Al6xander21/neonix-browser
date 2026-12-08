@@ -56,6 +56,97 @@ const YOUTUBE_AD_SKIPPER = `(() => {
     });
   };
 
+  // 1b) Anti-"I blocchi degli annunci violano i Termini di servizio": la richiesta del video
+  //     viene fatta in una variante per cui YouTube non applica il controllo anti-adblock.
+  //     Se YouTube risponde comunque con la schermata di blocco (o il video resta fermo),
+  //     si ricarica il video con la variante successiva, senza che l'utente veda niente.
+  const isPremium = () => {
+    try {
+      return window.ytInitialData?.topbar?.desktopTopbarRenderer?.logo?.topbarLogoRenderer?.iconImage?.iconType === 'YOUTUBE_PREMIUM_LOGO'
+        || document.getElementById('masthead')?.getAttribute('logo-type') === 'YOUTUBE_PREMIUM_LOGO';
+    } catch (e) { return false; }
+  };
+  const ALL_VARIANTS = location.pathname.startsWith('/embed/') ? ['channel', 'eafg'] : ['channel', 'oaeb', 'eafg'];
+  let variants = ALL_VARIANTS.slice();
+  const applyVariant = (body) => {
+    const v = variants[0];
+    if (!v || isPremium()) return;
+    const client = body.context && body.context.client;
+    if (!client) return;
+    if (v === 'channel' && (client.clientName === 'WEB' || client.clientName === 'WEB_EMBEDDED_PLAYER')) client.clientScreen = 'CHANNEL';
+    if (v === 'oaeb') body.params = 'oAEBogYBLg';
+    if (v === 'eafg') body.params = 'eAFgAQ';
+    const cpc = body.playbackContext && body.playbackContext.contentPlaybackContext;
+    if (cpc && typeof cpc.referer === 'string' && !cpc.referer.endsWith('#reloadxhr')) cpc.referer += '#reloadxhr';
+  };
+  const nativeStringify = JSON.stringify;
+  JSON.stringify = function (value) {
+    try {
+      if (value && typeof value === 'object' && !Array.isArray(value)
+        && (value.attestationRequest || (value.context && value.context.thirdParty && value.context.thirdParty.embeddedPlayerContext))) {
+        applyVariant(value);
+      }
+    } catch (e) {}
+    return nativeStringify.apply(this, arguments);
+  };
+  // YouTube passa al player una funzione "onAbnormalityDetected" che blocca il video
+  // quando si accorge dell'adblock: la sostituiamo con una che non fa niente.
+  try {
+    window.Promise.prototype.then = new Proxy(window.Promise.prototype.then, {
+      apply: (fn, self, args) => {
+        try {
+          if (typeof args[0] === 'function' && Function.prototype.toString.call(args[0]).includes('onAbnormalityDetected')) args[0] = function () {};
+        } catch (e) {}
+        return Reflect.apply(fn, self, args);
+      },
+    });
+  } catch (e) {}
+  let lastVideo = '';
+  let retries = 0;
+  let stallSince = 0;
+  const reloadWithNextVariant = (player, resp) => {
+    const vid = resp && resp.videoDetails && resp.videoDetails.videoId;
+    if (!vid || retries >= ALL_VARIANTS.length + 1) return;
+    retries++;
+    variants = variants.slice(1);
+    const qs = new URLSearchParams(location.search);
+    const start = (resp.playerConfig && resp.playerConfig.playbackStartConfig && resp.playerConfig.playbackStartConfig.startSeconds) || parseInt(qs.get('t'), 10) || 0;
+    stallSince = 0;
+    try { player.loadVideoById(vid, start); } catch (e) {}
+  };
+  const guard = () => {
+    if (isPremium()) return;
+    const href = location.href;
+    if (!href.includes('/watch?') && !href.includes('/embed/')) { variants = ALL_VARIANTS.slice(); retries = 0; return; }
+    const player = document.getElementById('movie_player');
+    if (!player || !player.getPlayerResponse) return;
+    let resp, stats, prog;
+    try { resp = player.getPlayerResponse(); stats = player.getStatsForNerds && player.getStatsForNerds(); prog = player.getProgressState && player.getProgressState(); } catch (e) { return; }
+    const vid = new URLSearchParams(location.search).get('v') || location.pathname.split('/')[2] || '';
+    if (vid !== lastVideo) { lastVideo = vid; retries = 0; stallSince = 0; if (!variants.length) variants = ALL_VARIANTS.slice(); }
+    // Pubblicità "cucite" dentro il video (SSAP): si salta alla fine del pezzo.
+    if (stats && typeof stats.debug_info === 'string' && stats.debug_info.startsWith('SSAP, AD')) {
+      if (prog && prog.duration > 0) try { player.seekTo(prog.duration); } catch (e) {}
+      return;
+    }
+    if (!resp) return;
+    const ps = resp.playabilityStatus || {};
+    const es = ps.errorScreen;
+    const runs = es ? nativeStringify((es.playerErrorMessageRenderer && es.playerErrorMessageRenderer.subreason && es.playerErrorMessageRenderer.subreason.runs)
+      || (es.playerInterstitialRenderer && es.playerInterstitialRenderer.content)) || '' : '';
+    const enforced = ps.status === 'UNPLAYABLE' && !(es && es.playerErrorMessageRenderer && es.playerErrorMessageRenderer.playerCaptchaViewModel)
+      && runs.includes('support.google.com/youtube/answer/3037019');
+    if (enforced) { reloadWithNextVariant(player, resp); return; }
+    // Video fermo senza immagine (0x0) e senza buffer: YouTube l'ha bloccato in silenzio.
+    const stuck = stats && stats.buffer_health_seconds === '0.00 s' && stats.resolution === '0x0'
+      && player.getPlayerState && player.getPlayerState() === 3;
+    if (stuck) {
+      if (!stallSince) stallSince = Date.now();
+      else if (Date.now() - stallSince > 6000) reloadWithNextVariant(player, resp);
+    } else stallSince = 0;
+  };
+  setInterval(guard, 500);
+
   // 2) Riserva: se un annuncio arrivasse comunque, resta coperto e viene saltato subito.
   // NB: i contenitori delle pubblicità DENTRO il player non vanno nascosti con display:none,
   // altrimenti YouTube non avvia il video. Lì rendiamo solo trasparente il video dell'annuncio.
@@ -74,6 +165,10 @@ const YOUTUBE_AD_SKIPPER = `(() => {
     'ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, #masthead-ad,',
     'ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer), ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]',
     '{ display: none !important; }',
+    // Avvisi anti-adblock (finestra "Gli adblocker non sono consentiti" e notifiche).
+    'ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),',
+    '#toast:has(> #text-container > yt-formatted-string#text.yt-notification-action-renderer)',
+    '{ display: none !important; }',
   ].join('\\n');
   const addStyle = () => {
     if (document.getElementById('neonix-yt-css')) return;
@@ -91,6 +186,12 @@ const YOUTUBE_AD_SKIPPER = `(() => {
     addStyle();
     const player = document.getElementById('movie_player');
     if (!player) return;
+    const enf = document.querySelector('ytd-enforcement-message-view-model');
+    if (enf) {
+      (enf.closest('tp-yt-paper-dialog') || enf).remove();
+      document.querySelectorAll('tp-yt-iron-overlay-backdrop').forEach((b) => b.remove());
+      try { if (player.getPlayerState && player.getPlayerState() === 2) player.playVideo(); } catch (e) {}
+    }
     const video = player.querySelector('video');
     const ad = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
     if (ad) {
