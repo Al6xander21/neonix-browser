@@ -13,8 +13,11 @@ const { parse: parseDomain } = require('tldts-experimental');
 const Store = require('./store');
 const { PICKER_CODE } = require('./picker');
 const { setupUpdater } = require('./updater');
+const { setupTools } = require('./tools');
 
 const PARTITION = 'persist:neonix';
+const PRIVATE_PARTITION = 'neonix-privata'; // senza "persist:" resta solo in memoria
+const FRAME_COLOR = '#080c14'; // come --frame in style.css
 const APP_NAME = 'Neonix';
 const LISTS_MAX_AGE = 3 * 24 * 60 * 60 * 1000; // aggiorna le liste ogni 3 giorni
 
@@ -83,6 +86,8 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 let mainWindow = null;
+let tools = null;
+let privateSession = null;
 let blocker = null;
 let blockerReady = false;
 let settings, bookmarks, history, downloadsStore;
@@ -93,15 +98,25 @@ let blockedFlushTimer = null;
 
 // ------------------------------------------------------------------ utilità
 
+// Chiamata per ogni richiesta di rete: gli stessi indirizzi tornano centinaia di volte, quindi
+// i risultati recenti restano pronti.
+const hostCache = new Map();
 function hostOf(url) {
+  if (!url) return '';
+  let host = hostCache.get(url);
+  if (host !== undefined) return host;
   try {
     const u = new URL(url);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    return u.hostname.replace(/^www\./, '');
+    host = u.protocol !== 'http:' && u.protocol !== 'https:' ? '' : u.hostname.replace(/^www\./, '');
   } catch {
-    return '';
+    host = '';
   }
+  if (hostCache.size > 400) hostCache.clear();
+  hostCache.set(url, host);
+  return host;
 }
+
+const isPrivate = (wc) => !!privateSession && !!wc && !wc.isDestroyed() && wc.session === privateSession;
 
 function isSiteAllowed(url) {
   const host = hostOf(url);
@@ -253,7 +268,6 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
     } else {
       console.warn('Costruzione filtri non riuscita:', result.error);
       // Offline: riusa la cache, anche se vecchia o di un altro insieme di liste.
-      // Offline: riusa la cache, anche se vecchia o di un altro insieme di liste.
       const old = fs.readdirSync(dir).filter((f) => /^adblock-engine.*\.bin$/.test(f)).map((f) => path.join(dir, f));
       for (const f of old) {
         try { engine = ElectronBlocker.deserialize(fs.readFileSync(f)); fallbackFile = f; break; } catch { /* prova la prossima */ }
@@ -354,10 +368,31 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
   blocker.on('request-redirected', countBlocked); // script pubblicitari sostituiti da versioni innocue
 
   blocker.enableBlockingInSession(ses);
+  if (privateSession) protectPrivate(ses);
   blockerReady = true;
   if (popupList) popupHosts = new Set(popupList);
   engineBuilding = false;
   send('adblock:status', adblockStatus());
+}
+
+// Schede private: stessi filtri della navigazione normale. Il motore registra i suoi canali
+// una volta sola, quindi qui si agganciano solo le richieste e lo script delle pagine.
+function protectPrivate(ses) {
+  const headers = (d, cb) => blocker.onHeadersReceived(d, cb);
+  const before = (d, cb) => blocker.onBeforeRequest(d, cb);
+  privateSession.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, headers);
+  privateSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, before);
+  const have = new Set(privateSession.getPreloadScripts().map((x) => x.filePath));
+  for (const script of ses.getPreloadScripts()) {
+    if (!have.has(script.filePath)) privateSession.registerPreloadScript({ type: 'frame', filePath: script.filePath });
+  }
+}
+
+function preparePrivateSession(ses) {
+  if (privateSession) return;
+  privateSession = session.fromPartition(PRIVATE_PARTITION);
+  setupSession(privateSession);
+  if (blocker && blockerReady) protectPrivate(ses);
 }
 
 // YouTube riconosce gli scriptlet delle liste e blocca il video ("Hai riscontrato interruzioni?").
@@ -389,7 +424,8 @@ function countBlockedFor(tabId) {
     tabBlocked.set(tabId, (tabBlocked.get(tabId) || 0) + 1);
     pendingBlockedNotify.add(tabId);
     try {
-      const host = hostOf(webContents.fromId(tabId)?.getURL() || '');
+      const wc = webContents.fromId(tabId);
+      const host = isPrivate(wc) ? '' : hostOf(wc?.getURL() || ''); // niente tracce delle schede private
       if (host) st.sites[host] = (st.sites[host] || 0) + 1;
     } catch { /* scheda chiusa */ }
   }
@@ -592,11 +628,11 @@ function createWindow() {
     y: s.bounds?.y,
     minWidth: 640,
     minHeight: 420,
-    backgroundColor: '#07070c',
+    backgroundColor: FRAME_COLOR,
     title: APP_NAME,
     icon: path.join(__dirname, '..', 'build', 'icon.png'),
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#07070c', symbolColor: '#c9c9de', height: 42 },
+    titleBarOverlay: { color: FRAME_COLOR, symbolColor: '#b9c6dc', height: 42 },
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -608,7 +644,8 @@ function createWindow() {
     },
   });
   if (s.maximized) mainWindow.maximize();
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow.once('ready-to-show', () => (process.env.NEONIX_PROFILE_DIR ? mainWindow.showInactive() : mainWindow.show()));
+  tools.watchRestores(mainWindow);
   mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
 
   const saveBounds = () => {
@@ -656,7 +693,7 @@ function createWindow() {
     prefs.nodeIntegration = false;
     prefs.contextIsolation = true;
     prefs.sandbox = true;
-    params.partition = PARTITION;
+    params.partition = params.partition === PRIVATE_PARTITION ? PRIVATE_PARTITION : PARTITION;
   });
   // La finestra dell'interfaccia non deve mai navigare altrove.
   mainWindow.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -668,8 +705,11 @@ function shortcutFor(input) {
   if (input.type !== 'keyDown') return null;
   const k = (input.key || '').toLowerCase();
   const ctrl = input.control || input.meta;
-  if (ctrl && input.shift && k === 't') return 'reopen-tab';
-  if (ctrl && input.shift && k === 'i') return 'devtools';
+  if (ctrl && input.shift) {
+    const map = { t: 'reopen-tab', i: 'devtools', n: 'private-tab', s: 'screenshot', p: 'pip', g: 'game-mode', e: 'performance' };
+    if (map[k]) return map[k];
+  }
+  if (ctrl && !input.shift && !input.alt && input.code === 'Space') return 'palette';
   if (ctrl && k === 'tab') return input.shift ? 'prev-tab' : 'next-tab';
   if (ctrl && !input.shift && !input.alt) {
     const map = {
@@ -695,6 +735,7 @@ let windowWasFullscreen = false; // la finestra era già a schermo intero (F11) 
 
 function setupGuestContents(contents) {
   const host = () => contents.hostWebContents;
+  tools.tabCreated(contents);
 
   contents.on('enter-html-full-screen', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -720,7 +761,7 @@ function setupGuestContents(contents) {
         bumpStat('popups');
         host()?.send('popup:blocked', { url });
       } else {
-        host()?.send('tabs:open', { url, background: disposition === 'background-tab' });
+        host()?.send('tabs:open', { url, background: disposition === 'background-tab', private: isPrivate(contents) });
       }
     }
     return { action: 'deny' };
@@ -751,7 +792,7 @@ function setupGuestContents(contents) {
 
   contents.on('context-menu', (_e, p) => {
     const t = [];
-    const openTab = (url) => host()?.send('tabs:open', { url, background: true });
+    const openTab = (url) => host()?.send('tabs:open', { url, background: true, private: isPrivate(contents) });
     if (p.linkURL) {
       t.push(
         { label: 'Apri link in nuova scheda', click: () => openTab(p.linkURL) },
@@ -780,7 +821,7 @@ function setupGuestContents(contents) {
       const q = p.selectionText.trim().slice(0, 200);
       t.push(
         { label: 'Copia', role: 'copy' },
-        { label: `Cerca "${q.length > 30 ? q.slice(0, 30) + '…' : q}"`, click: () => host()?.send('tabs:search', q) },
+        { label: `Cerca "${q.length > 30 ? q.slice(0, 30) + '…' : q}"`, click: () => host()?.send('tabs:search', q, isPrivate(contents)) },
         { type: 'separator' },
       );
     }
@@ -801,7 +842,7 @@ function setupGuestContents(contents) {
 function registerIpc(ses) {
   ipcMain.handle('settings:get', () => settings.get());
   ipcMain.handle('settings:set', (_e, patch) => {
-    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab'];
+    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab', 'sleepAfter', 'sleepSkip'];
     const s = settings.get();
     for (const key of allowed) if (key in patch) s[key] = patch[key];
     settings.save();
@@ -1018,8 +1059,11 @@ function registerIpc(ses) {
   ipcMain.handle('window:toggle-fullscreen', () => {
     if (mainWindow) mainWindow.setFullScreen(!mainWindow.isFullScreen());
   });
-  ipcMain.handle('window:set-overlay', (_e, color) => {
-    try { mainWindow?.setTitleBarOverlay({ color, symbolColor: '#c9c9de', height: 42 }); } catch { /* ignore */ }
+  // Schede private: la sessione nasce alla prima scheda privata e si svuota con l'ultima.
+  ipcMain.handle('private:open', () => { preparePrivateSession(ses); return PRIVATE_PARTITION; });
+  ipcMain.handle('private:end', async () => {
+    if (!privateSession) return;
+    await Promise.allSettled([privateSession.clearStorageData(), privateSession.clearCache(), privateSession.clearAuthCache()]);
   });
   ipcMain.handle('app:initial-urls', () => process.argv.slice(1).filter((a) => /^https?:\/\//i.test(a)));
   ipcMain.handle('app:version', () => app.getVersion());
@@ -1052,6 +1096,18 @@ async function widevineReady() {
   }
 }
 
+function setupSession(ses) {
+  ses.setUserAgent(cleanUserAgent(ses.getUserAgent()));
+  ses.setPermissionRequestHandler((wc, permission, callback) => {
+    // Permessi comuni consentiti; quelli più sensibili sono negati.
+    const ok = ['fullscreen', 'clipboard-sanitized-write', 'notifications', 'media', 'pointerLock', 'display-capture', 'mediaKeySystem'];
+    if (permission === 'media' || permission === 'display-capture') tools.mediaGranted(wc); // in chiamata: mai in pausa
+    callback(ok.includes(permission));
+  });
+  setupGoogleLogin(ses);
+  setupDownloads(ses);
+}
+
 app.whenReady().then(async () => {
   const widevine = await widevineReady();
   if (process.env.NEONIX_DEBUG) console.log('Widevine:', widevine);
@@ -1066,6 +1122,8 @@ app.whenReady().then(async () => {
     animations: true,
     session: [],
     blockedTotal: 0,
+    sleepAfter: 15, // minuti prima di mettere in pausa una scheda non usata (0 = mai)
+    sleepSkip: ['discord.com', 'web.whatsapp.com', 'open.spotify.com', 'music.youtube.com'], // mai in pausa
   });
   bookmarks = new Store(dir, 'bookmarks', []);
   history = new Store(dir, 'history', []);
@@ -1074,16 +1132,9 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
 
   const ses = session.fromPartition(PARTITION);
-  ses.setUserAgent(cleanUserAgent(ses.getUserAgent()));
   app.userAgentFallback = cleanUserAgent(app.userAgentFallback);
-  ses.setPermissionRequestHandler((_wc, permission, callback) => {
-    // Permessi comuni consentiti; quelli più sensibili sono negati.
-    const ok = ['fullscreen', 'clipboard-sanitized-write', 'notifications', 'media', 'pointerLock', 'display-capture', 'mediaKeySystem'];
-    callback(ok.includes(permission));
-  });
-
-  setupGoogleLogin(ses);
-  setupDownloads(ses);
+  tools = setupTools();
+  setupSession(ses);
   registerIpc(ses);
   createWindow();
   setupUpdater(send);

@@ -22,6 +22,22 @@ const ACCENTS = {
   rgb: ['#ff0040', '#00ff88'],
 };
 const ACCENT_NAMES = { cyber: 'Cyber', toxic: 'Toxic', inferno: 'Inferno', ultra: 'Ultraviolet', ice: 'Ice', rgb: 'RGB' };
+// Ricerca diretta in un sito: "@yt gatti" cerca su YouTube.
+const SITE_SEARCH = {
+  yt: ['YouTube', 'https://www.youtube.com/results?search_query='],
+  twitch: ['Twitch', 'https://www.twitch.tv/search?term='],
+  steam: ['Steam', 'https://store.steampowered.com/search/?term='],
+  reddit: ['Reddit', 'https://www.reddit.com/search/?q='],
+  wiki: ['Wikipedia', 'https://it.wikipedia.org/w/index.php?search='],
+  amazon: ['Amazon', 'https://www.amazon.it/s?k='],
+  maps: ['Google Maps', 'https://www.google.com/maps/search/'],
+  img: ['Google Immagini', 'https://www.google.com/search?udm=2&q='],
+};
+function siteSearch(text) {
+  const m = /^@(\w+)\s+(.+)$/.exec(text.trim());
+  const site = m && SITE_SEARCH[m[1].toLowerCase()];
+  return site ? { name: site[0], text: m[2], url: site[1] + encodeURIComponent(m[2]) } : null;
+}
 const DEFAULT_TILES = [
   { title: 'YouTube', url: 'https://www.youtube.com' },
   { title: 'Twitch', url: 'https://www.twitch.tv' },
@@ -60,6 +76,8 @@ const engine = () => ENGINES[settings.searchEngine] || ENGINES.google;
 function toUrl(text) {
   const t = text.trim();
   if (!t) return null;
+  const site = siteSearch(t);
+  if (site) return site.url;
   if (/^(https?|file|about|data|view-source):/i.test(t)) return t;
   if (/^(localhost|\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:]+\])(:\d+)?(\/.*)?$/i.test(t)) return 'http://' + t;
   if (!/\s/.test(t) && /^[^/?#]+\.[a-z]{2,}(:\d+)?([/?#].*)?$/i.test(t)) return 'https://' + t;
@@ -153,13 +171,16 @@ const SEP = '<div class="msep"></div>';
 
 // ------------------------------------------------------------------ schede
 
-function createTab(url = NEWTAB, { background = false, lazy = false, title, afterActive = false } = {}) {
+function createTab(url = NEWTAB, { background = false, lazy = false, title, afterActive = false, pinned = false, private: priv = false } = {}) {
   const tab = {
     id: nextId++, url, title: title || (url === NEWTAB ? 'Nuova scheda' : url), favicon: '', loading: false,
     webview: null, wcId: null, blocked: 0, audible: false, muted: false, zoom: 0, error: null, isNew: true,
+    pinned, private: priv, media: false, sleepToken: null, lastActive: Date.now(),
   };
   const idx = afterActive ? tabs.findIndex((t) => t.id === activeId) + 1 : tabs.length;
-  tabs.splice(idx > 0 ? idx : tabs.length, 0, tab);
+  // Le schede fissate restano sempre tutte a sinistra.
+  const pins = pinnedCount();
+  tabs.splice(pinned ? pins : Math.max(pins, idx > 0 ? idx : tabs.length), 0, tab);
   if (!lazy && url !== NEWTAB) ensureWebview(tab);
   if (!background) activate(tab.id); else renderTabs();
   saveSession();
@@ -169,19 +190,22 @@ function createTab(url = NEWTAB, { background = false, lazy = false, title, afte
 function ensureWebview(tab) {
   if (tab.webview || tab.url === NEWTAB) return tab.webview;
   const wv = document.createElement('webview');
-  wv.setAttribute('partition', 'persist:neonix');
+  wv.setAttribute('partition', tab.private ? PRIVATE_PARTITION : 'persist:neonix');
   wv.setAttribute('allowpopups', '');
   wv.setAttribute('webpreferences', 'contextIsolation=yes, sandbox=yes');
-  wv.src = tab.url;
+  wv.src = tab.sleepToken ? RESTORE_URL + tab.sleepToken : tab.url; // scheda in pausa: riparte da dov'era
+  tab.sleepToken = null;
   tab.webview = wv;
   bindWebview(tab, wv);
   $('#views').appendChild(wv);
-  if (tab.id === activeId) wv.classList.add('active');
+  layoutViews();
   return wv;
 }
 
 function bindWebview(tab, wv) {
   const isActive = () => tab.id === activeId;
+  // Schermo diviso: cliccando su una delle due pagine, quella diventa la scheda attiva.
+  wv.addEventListener('focus', () => { if (!isActive() && isVisibleTab(tab.id)) activate(tab.id); });
   wv.addEventListener('did-attach', () => {
     try { tab.wcId = wv.getWebContentsId(); } catch { /* non ancora */ }
   });
@@ -207,27 +231,30 @@ function bindWebview(tab, wv) {
   wv.addEventListener('did-navigate', (e) => {
     if (hostOf(e.url) !== hostOf(tab.url)) tab.favicon = ''; // stesso sito: tieni l'icona
     tab.url = e.url;
-    api.history.add({ url: e.url, title: tab.title });
-    if (isActive()) { updateAddress(); updateNav(); updateShield(); updateStar(); }
+    tab.media = false;
+    if (!tab.private) api.history.add({ url: e.url, title: tab.title });
+    if (isActive()) { updateAddress(); updateNav(); updateShield(); updateStar(); updatePip(); }
     saveSession();
   });
   wv.addEventListener('did-navigate-in-page', (e) => {
     if (!e.isMainFrame) return;
     tab.url = e.url;
-    api.history.add({ url: e.url, title: tab.title, favicon: tab.favicon });
+    if (!tab.private) api.history.add({ url: e.url, title: tab.title, favicon: tab.favicon });
     if (isActive()) { updateAddress(); updateNav(); updateStar(); }
     saveSession();
   });
   wv.addEventListener('page-title-updated', (e) => {
     tab.title = e.title || tab.url;
-    api.history.update(tab.url, { title: tab.title });
+    if (!tab.private) api.history.update(tab.url, { title: tab.title });
     renderTabs();
     if (isActive()) document.title = `${tab.title} — Neonix`;
   });
   wv.addEventListener('page-favicon-updated', (e) => {
     tab.favicon = e.favicons?.[0] || '';
-    if (tab.favicon) faviconByHost.set(hostOf(tab.url), tab.favicon); // icona per le scorciatoie
-    api.history.update(tab.url, { favicon: tab.favicon });
+    if (!tab.private) {
+      if (tab.favicon) faviconByHost.set(hostOf(tab.url), tab.favicon); // icona per le scorciatoie
+      api.history.update(tab.url, { favicon: tab.favicon });
+    }
     renderTabs();
   });
   wv.addEventListener('did-fail-load', (e) => {
@@ -248,10 +275,14 @@ function bindWebview(tab, wv) {
       if (audible !== tab.audible) { tab.audible = audible; renderTabs(); }
     }, 1200);
   };
-  wv.addEventListener('media-started-playing', checkAudio);
+  wv.addEventListener('media-started-playing', () => {
+    tab.media = true;
+    if (isActive()) updatePip();
+    checkAudio();
+  });
   wv.addEventListener('media-paused', checkAudio);
-  wv.addEventListener('enter-html-full-screen', () => document.body.classList.add('fullscreen'));
-  wv.addEventListener('leave-html-full-screen', () => document.body.classList.remove('fullscreen'));
+  wv.addEventListener('enter-html-full-screen', () => { wv.classList.add('full'); document.body.classList.add('fullscreen'); });
+  wv.addEventListener('leave-html-full-screen', () => { wv.classList.remove('full'); document.body.classList.remove('fullscreen'); });
   wv.addEventListener('found-in-page', (e) => {
     const r = e.result;
     if (r.finalUpdate) $('#find-count').textContent = r.matches ? `${r.activeMatchOrdinal}/${r.matches}` : '0/0';
@@ -262,12 +293,16 @@ function bindWebview(tab, wv) {
 function activate(id) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
+  const prev = activeTab();
+  if (prev) prev.lastActive = Date.now(); // da qui conta il tempo per la pausa automatica
   activeId = id;
+  tab.lastActive = Date.now();
+  if (inSplit(id) && tab.url === NEWTAB) split = null;
   ensureWebview(tab);
-  for (const t of tabs) t.webview?.classList.toggle('active', t.id === id);
+  layoutViews();
   const nt = $('#newtab');
   const showNt = tab.url === NEWTAB;
-  if (showNt && !nt.classList.contains('show')) { nt.classList.add('show'); renderNewTab(); } else if (!showNt) nt.classList.remove('show');
+  if (showNt && (!nt.classList.contains('show') || prev !== tab)) { nt.classList.add('show'); renderNewTab(); } else if (!showNt) nt.classList.remove('show');
   document.title = `${tab.title} — Neonix`;
   closeFind();
   showStatus('');
@@ -278,6 +313,7 @@ function activate(id) {
   updateShield();
   updateStar();
   updateErrorPage();
+  updatePip();
   if (tab.url === NEWTAB) setTimeout(() => $('#nt-input').focus(), 30);
   else tab.webview?.focus();
   saveSession();
@@ -287,12 +323,15 @@ function closeTab(id) {
   const i = tabs.findIndex((t) => t.id === id);
   if (i < 0) return;
   const tab = tabs[i];
-  if (tab.url !== NEWTAB) closedStack.push({ url: tab.url, title: tab.title });
+  if (tab.url !== NEWTAB && !tab.private) closedStack.push({ url: tab.url, title: tab.title });
   if (closedStack.length > 25) closedStack.shift();
   hideHoverCard(true);
 
   const el = tabEl(id);
   tabs.splice(i, 1);
+  if (tab.sleepToken) api.tab.forget(tab.sleepToken);
+  if (inSplit(id)) { split = null; layoutViews(); }
+  if (tab.private) endPrivateIfDone();
   if (el) {
     // Fissa la larghezza attuale e poi la porta a zero: chiusura fluida.
     el.style.maxWidth = `${el.offsetWidth}px`;
@@ -312,14 +351,14 @@ function closeTab(id) {
 
 function closeOtherTabs(keepId, onlyRight = false) {
   const idx = tabs.findIndex((t) => t.id === keepId);
-  const ids = tabs.filter((t, i) => t.id !== keepId && (!onlyRight || i > idx)).map((t) => t.id);
+  const ids = tabs.filter((t, i) => t.id !== keepId && !t.pinned && (!onlyRight || i > idx)).map((t) => t.id);
   if (!onlyRight) activate(keepId);
   ids.forEach(closeTab);
 }
 
 function duplicateTab(id) {
   const t = tabs.find((x) => x.id === id);
-  if (t) createTab(t.url, { title: t.title, afterActive: true });
+  if (t) createTab(t.url, { title: t.title, afterActive: true, private: t.private });
 }
 
 function toggleMute(id) {
@@ -344,7 +383,6 @@ function navigate(input, tab = activeTab()) {
     tab.title = url;
     $('#newtab').classList.remove('show');
     ensureWebview(tab);
-    tab.webview.classList.toggle('active', tab.id === activeId);
   } else {
     tab.url = url;
     tab.webview.src = url; // gli errori sono gestiti da did-fail-load
@@ -357,7 +395,7 @@ function navigate(input, tab = activeTab()) {
 function goHome(tab = activeTab()) {
   if (!tab) return;
   if (tab.webview) { tab.webview.remove(); tab.webview = null; tab.wcId = null; }
-  tab.url = NEWTAB; tab.title = 'Nuova scheda'; tab.favicon = ''; tab.error = null; tab.loading = false; tab.blocked = 0;
+  tab.url = NEWTAB; tab.title = tab.private ? 'Scheda privata' : 'Nuova scheda'; tab.favicon = ''; tab.error = null; tab.loading = false; tab.blocked = 0;
   activate(tab.id);
 }
 
@@ -382,14 +420,27 @@ function buildTabEl(t) {
   return el;
 }
 
+// Un caricamento genera decine di eventi: le schede si ridisegnano al massimo una volta per
+// fotogramma.
+let tabsRaf = 0;
 function renderTabs() {
+  if (!tabsRaf) tabsRaf = requestAnimationFrame(drawTabs);
+}
+
+function drawTabs() {
+  tabsRaf = 0;
   const box = $('#tabs');
   const live = [...box.children].filter((c) => !c.classList.contains('closing'));
   const existing = new Map(live.map((c) => [Number(c.dataset.id), c]));
-  const avail = $('#titlebar').clientWidth - 140 - 6 - 36 - 16 - 30 - 32;
-  const narrow = tabs.length > 0 && Math.min(TAB_MAX, avail / tabs.length) < 64;
+  const pins = pinnedCount();
+  const avail = $('#titlebar').clientWidth - 140 - 6 - 36 - 16 - 30 - 32 - pins * 42;
+  const narrow = tabs.length > pins && Math.min(TAB_MAX, avail / (tabs.length - pins)) < 64;
+  const nextLive = (el) => { while (el && el.classList.contains('closing')) el = el.nextElementSibling; return el; };
+  // Via le schede che non esistono più (quelle in chiusura si tolgono da sole).
+  for (const [id, el] of existing) if (!tabs.some((t) => t.id === id)) el.remove();
+  let slot = nextLive(box.firstElementChild); // elemento che occupa ora la posizione da riempire
 
-  tabs.forEach((t, i) => {
+  tabs.forEach((t) => {
     let el = existing.get(t.id);
     if (!el) {
       el = buildTabEl(t);
@@ -400,7 +451,11 @@ function renderTabs() {
     }
     t.isNew = false;
     el.classList.toggle('active', t.id === activeId);
-    el.classList.toggle('narrow', narrow);
+    el.classList.toggle('narrow', narrow && !t.pinned);
+    el.classList.toggle('pinned', !!t.pinned);
+    el.classList.toggle('private', !!t.private);
+    el.classList.toggle('asleep', isAsleep(t));
+    el.classList.toggle('paired', inSplit(t.id));
     el.setAttribute('aria-selected', String(t.id === activeId));
     const iconEl = el.querySelector('.tab-icon');
     const iconKey = t.loading ? 'loading' : (t.favicon || (t.url === NEWTAB ? 'logo' : 'globe'));
@@ -423,10 +478,9 @@ function renderTabs() {
       audio.title = t.muted ? 'Riattiva audio scheda' : 'Disattiva audio scheda';
     }
     // Inserisce/sposta solo se fuori posto, così non riparte nessuna animazione.
-    const liveNow = [...box.children].filter((c) => !c.classList.contains('closing'));
-    if (liveNow[i] !== el) box.insertBefore(el, liveNow[i] || null);
+    if (slot === el) slot = nextLive(el.nextElementSibling);
+    else box.insertBefore(el, slot);
   });
-  for (const [id, el] of existing) if (!tabs.some((t) => t.id === id)) el.remove();
 }
 
 // Trascinamento delle schede: la scheda segue il mouse, le altre scivolano al loro posto.
@@ -466,13 +520,14 @@ function bindTabDrag(el, id) {
       let idx = list.indexOf(el);
       const next = list[idx + 1];
       const prev = list[idx - 1];
-      if (next && center > next.offsetLeft + next.offsetWidth / 2) {
+      const samePin = (other) => !!other && other.classList.contains('pinned') === el.classList.contains('pinned');
+      if (samePin(next) && center > next.offsetLeft + next.offsetWidth / 2) {
         const old = next.offsetLeft;
         box.insertBefore(next, el);
         base += next.offsetWidth;
         slide(next, old);
         moveTabInArray(id, 1);
-      } else if (prev && center < prev.offsetLeft + prev.offsetWidth / 2) {
+      } else if (samePin(prev) && center < prev.offsetLeft + prev.offsetWidth / 2) {
         const old = prev.offsetLeft;
         box.insertBefore(el, prev);
         base -= prev.offsetWidth;
@@ -519,7 +574,7 @@ function scheduleHoverCard(id, el) {
     const t = tabs.find((x) => x.id === id);
     if (!t || el.classList.contains('dragging')) return;
     card.querySelector('.hc-title').textContent = t.title;
-    card.querySelector('.hc-host').textContent = t.url === NEWTAB ? 'Neonix' : (hostOf(t.url) || t.url);
+    card.querySelector('.hc-host').textContent = t.url === NEWTAB ? 'Neonix' : `${hostOf(t.url) || t.url}${isAsleep(t) ? ', in pausa' : ''}`;
     const r = el.getBoundingClientRect();
     card.style.left = `${Math.max(8, Math.min(window.innerWidth - 268, r.left))}px`;
     card.classList.add('show');
@@ -548,6 +603,11 @@ function openTabMenu(id, x, y) {
     menuItem('reload', 'Ricarica', { act: 'tab-reload', kbd: 'Ctrl+R', disabled: !t.webview }),
     menuItem('copy', 'Duplica', { act: 'tab-duplicate', disabled: t.url === NEWTAB }),
     menuItem(t.muted ? 'sound' : 'mute', t.muted ? 'Riattiva audio scheda' : 'Disattiva audio scheda', { act: 'tab-mute', disabled: !t.webview }),
+    menuItem('pin', t.pinned ? 'Non fissare più' : 'Fissa a sinistra', { act: 'tab-pin' }),
+    SEP,
+    menuItem('split', inSplit(id) ? 'Chiudi schermo diviso' : 'Affianca alla scheda attiva', { act: 'tab-split', disabled: !inSplit(id) && (id === activeId || t.url === NEWTAB || activeTab()?.url === NEWTAB) }),
+    menuItem('moon', 'Metti in pausa', { act: 'tab-sleep', disabled: !t.webview || isVisibleTab(id) }),
+    menuItem('bolt', neverSleeps(t) ? 'Consenti la pausa a questo sito' : 'Tieni sempre attivo questo sito', { act: 'tab-never', disabled: !hostOf(t.url) }),
     SEP,
     menuItem('close', 'Chiudi', { act: 'tab-close', kbd: 'Ctrl+W' }),
     menuItem('tab', 'Chiudi le altre schede', { act: 'tab-close-others', disabled: tabs.length < 2 }),
@@ -566,6 +626,17 @@ function runTabMenu(act, id) {
     case 'tab-reload': t.webview?.reload(); break;
     case 'tab-duplicate': activate(id); duplicateTab(id); break;
     case 'tab-mute': toggleMute(id); break;
+    case 'tab-pin': togglePin(id); break;
+    case 'tab-split': if (inSplit(id)) endSplit(); else startSplit(id); break;
+    case 'tab-sleep': sleepTab(t, true); break;
+    case 'tab-never': {
+      const h = hostOf(t.url);
+      const list = settings.sleepSkip || [];
+      const off = neverSleeps(t);
+      saveSetting({ sleepSkip: off ? list.filter((x) => h !== x && !h.endsWith(`.${x}`)) : [...list, h] });
+      toast(off ? `${h} può andare in pausa` : `${h} resterà sempre attivo`);
+      break;
+    }
     case 'tab-close': closeTab(id); break;
     case 'tab-close-others': closeOtherTabs(id); break;
     case 'tab-close-right': closeOtherTabs(id, true); break;
@@ -577,7 +648,8 @@ let sessionTimer;
 function saveSession() {
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(() => {
-    const list = tabs.filter((t) => t.url !== NEWTAB).map((t) => ({ url: t.url, title: t.title, active: t.id === activeId }));
+    const list = tabs.filter((t) => t.url !== NEWTAB && !t.private)
+      .map((t) => ({ url: t.url, title: t.title, favicon: t.favicon, pinned: t.pinned, active: t.id === activeId }));
     api.session.save(list);
   }, 500);
 }
@@ -621,6 +693,9 @@ function updateNav() {
   reload.classList.toggle('loading', !!t?.loading);
   reload.title = t?.loading ? 'Interrompi caricamento' : 'Ricarica (F5)';
 }
+
+// Il pulsante "video in finestrella" compare solo quando nella pagina c'è un video o un audio.
+function updatePip() { $('#btn-pip').hidden = !activeTab()?.media; }
 
 function updateProgress() {
   const p = $('#progress');
@@ -668,7 +743,7 @@ async function toggleBookmark() {
   updateStar();
   renderBookmarksBar();
   replay($('#btn-star'), 'pop');
-  toast(was ? 'Rimosso dai preferiti' : '★ Aggiunto ai preferiti');
+  toast(was ? 'Rimosso dai preferiti' : 'Aggiunto ai preferiti');
 }
 
 function renderBookmarksBar() {
@@ -704,8 +779,13 @@ async function updateSuggestions() {
   const seen = new Set();
   const items = [];
   const direct = toUrl(q);
-  const isSearch = direct.startsWith(engine().url);
-  items.push({ kind: isSearch ? 'search' : 'go', url: direct, title: q, sub: isSearch ? `Cerca con ${engine().name}` : 'Vai al sito' });
+  const site = siteSearch(q);
+  const isSearch = !!site || direct.startsWith(engine().url);
+  if (/^@\w*$/.test(q)) {
+    // "@" da sola elenca i siti in cui si può cercare direttamente.
+    for (const [k, [name]] of Object.entries(SITE_SEARCH)) if (`@${k}`.startsWith(ql)) items.push({ kind: 'search', fill: `@${k} `, title: `@${k}`, sub: `Cerca su ${name}` });
+  }
+  if (!items.length) items.push({ kind: isSearch ? 'search' : 'go', url: direct, title: site ? site.text : q, sub: site ? `Cerca su ${site.name}` : isSearch ? `Cerca con ${engine().name}` : 'Vai al sito' });
   for (const b of bookmarks) {
     if (items.length >= 7) break;
     if ((b.url.toLowerCase().includes(ql) || b.title.toLowerCase().includes(ql)) && !seen.has(b.url)) {
@@ -728,6 +808,7 @@ async function updateSuggestions() {
     el.addEventListener('mousedown', (e) => {
       e.preventDefault();
       const it = suggItems[Number(el.dataset.i)];
+      if (it.fill) { input.value = it.fill; updateSuggestions(); return; }
       closeSuggestions();
       navigate(it.url);
       $('#address').blur();
@@ -848,7 +929,15 @@ function renderAppMenu() {
   $('#app-menu').innerHTML = [
     ready ? menuItem('update', `Aggiorna Neonix ${updateState.version}`, { act: 'install-update', kbd: 'Riavvia', cls: 'accent' }) + SEP : '',
     menuItem('tab', 'Nuova scheda', { act: 'new-tab', kbd: 'Ctrl+T' }),
+    menuItem('mask', 'Nuova scheda privata', { act: 'private-tab', kbd: 'Ctrl+Maiusc+N' }),
     menuItem('restore', 'Riapri scheda chiusa', { act: 'reopen-tab', kbd: 'Ctrl+Maiusc+T', disabled: !closedStack.length }),
+    menuItem('bolt', 'Comandi rapidi', { act: 'palette', kbd: 'Ctrl+Spazio' }),
+    SEP,
+    menuItem('game', 'Modalità gioco', { act: 'game-mode', kbd: gameMode ? 'Attiva' : 'Spenta', cls: gameMode ? 'accent' : '' }),
+    menuItem('gauge', 'Prestazioni', { act: 'performance', kbd: 'Ctrl+Maiusc+E' }),
+    menuItem('split', inSplit(activeId) ? 'Chiudi schermo diviso' : 'Dividi lo schermo', { act: 'split', disabled: !hasPage }),
+    menuItem('pip', 'Video in finestrella', { act: 'pip', kbd: 'Ctrl+Maiusc+P', disabled: !hasPage }),
+    menuItem('camera', 'Schermata della pagina', { act: 'screenshot', kbd: 'Ctrl+Maiusc+S', disabled: !hasPage }),
     SEP,
     menuItem('history', 'Cronologia', { act: 'history', kbd: 'Ctrl+H' }),
     menuItem('download', 'Download', { act: 'downloads', kbd: 'Ctrl+J' }),
@@ -865,7 +954,7 @@ function renderAppMenu() {
     menuItem('code', 'Strumenti per sviluppatori', { act: 'devtools', kbd: 'F12', disabled: !hasPage }),
     SEP,
     menuItem(shield.enabled ? 'shield' : 'shield-off', 'Scudo anti‑pubblicità', { act: 'shield', kbd: shield.enabled ? 'Attivo' : 'Spento' }),
-    menuItem('search', 'Blocca elemento nella pagina', { act: 'pick-element', disabled: !hasPage }),
+    menuItem('close', 'Blocca elemento nella pagina', { act: 'pick-element', disabled: !hasPage }),
     menuItem('gear', 'Opzioni', { act: 'settings' }),
   ].join('');
 }
@@ -881,7 +970,7 @@ function toggleAppMenu() {
 
 // Personalizzazione (salvata in settings.newtab), come la pagina Nuova scheda di Chrome.
 const NT_MAX_SHORTCUTS = 10;
-const NT_COLORS = ['#0b0b12', '#101a2b', '#1a1026', '#0f1f1a', '#2a1212', '#1f1f1f'];
+const NT_COLORS = ['#0a0f19', '#101a2b', '#1a1026', '#0f1f1a', '#2a1212', '#1f1f1f'];
 const NT_DEFAULTS = {
   mode: 'custom', // 'custom' = le mie scorciatoie, 'top' = siti più visitati
   hidden: [], // siti nascosti dai "più visitati"
@@ -984,7 +1073,9 @@ async function renderNewTab() {
   if (cfg.bg === 'image' && ntBgCache === undefined) ntBgCache = await api.newtab.getBg();
   $('#nt-photo').style.backgroundImage = cfg.bg === 'image' && ntBgCache ? `url("${ntBgCache}")` : '';
   $('#nt-blocked').textContent = fmtNum(shield.total);
+  nt.classList.toggle('private', !!activeTab()?.private);
   updateClock();
+  updateNtStats();
 
   const box = $('#nt-tiles');
   box.hidden = !cfg.show.shortcuts;
@@ -1046,6 +1137,7 @@ function openTileMenu(i, url, mode, x, y) {
 // ------------------------------------------------------------------ finestre di dialogo
 
 function openModal(html, bind) {
+  closePalette(false);
   const modal = $('#modal');
   modal.innerHTML = html;
   $('#modal-scrim').classList.add('open');
@@ -1054,6 +1146,7 @@ function openModal(html, bind) {
   modal.querySelector('input:not([type=checkbox]):not([type=radio]):not([type=color])')?.focus();
 }
 function closeModal() {
+  if (!$('#modal').classList.contains('open')) return;
   $('#modal').classList.remove('open');
   $('#modal-scrim').classList.remove('open');
 }
@@ -1117,7 +1210,7 @@ function openCustomize() {
       </div>
       ${cfg.bg === 'color' ? `<div class="m-row"><div class="p-title">Colore</div><div class="swatches">${colorSw}<label class="swatch custom" title="Scegli un colore"><input type="color" id="nt-color" value="${cfg.bgColor}"></label></div></div>` : ''}
       ${cfg.bg === 'image' ? `<div class="m-row"><div class="p-title">Immagine</div><div style="display:flex;gap:8px"><button class="btn" id="nt-pick">${icon('image')}${ntBgCache ? 'Cambia' : 'Carica'} immagine</button>${ntBgCache ? '<button class="btn danger" id="nt-unpick">Rimuovi</button>' : ''}</div></div>` : ''}
-      ${cfg.bg === 'neonix' ? sw('nt-glow', cfg.glow, 'Luci animate', 'Bagliori neon che si muovono lentamente') : ''}
+      ${cfg.bg === 'neonix' ? sw('nt-glow', cfg.glow, 'Luce neon', 'Un alone colorato dietro la pagina') : ''}
 
       <div class="p-group">Scorciatoie</div>
       <div class="m-radio">
@@ -1130,7 +1223,7 @@ function openCustomize() {
       <div class="p-group">Elementi della pagina</div>
       ${sw('nt-show-logo', cfg.show.logo, 'Logo Neonix')}
       ${sw('nt-show-clock', cfg.show.clock, 'Data e ora')}
-      ${sw('nt-show-stats', cfg.show.stats, 'Contatore dello scudo')}
+      ${sw('nt-show-stats', cfg.show.stats, 'Memoria, schede in pausa e blocchi')}
 
       <div class="p-group">Colore neon</div>
       <div class="swatches" style="padding:2px 4px 6px">${accentSw}</div>
@@ -1184,7 +1277,8 @@ function openCustomize() {
 
 function updateClock() {
   const d = new Date();
-  $('#nt-clock').textContent = `${d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })} · ${d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}`;
+  $('#nt-time').textContent = d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+  $('#nt-date').textContent = d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
 }
 
 // ------------------------------------------------------------------ pannello laterale
@@ -1224,6 +1318,7 @@ function renderPanel() {
       if (changed && currentPanel === 'shield' && document.activeElement?.id !== 'sh-rules') renderShieldPanel(body);
     }), 50);
   }
+  else if (currentPanel === 'perf') renderPerfPanel(body);
   else if (currentPanel === 'settings') renderSettingsPanel(body);
 }
 
@@ -1453,6 +1548,9 @@ function renderSettingsPanel(body) {
     <div class="p-group">Blocco pubblicità</div>
     <div class="set-row"><div><div class="p-title">Scudo anti-pubblicità</div><div class="p-sub">Filtri, privacy, regole personalizzate e statistiche</div></div>
       <button class="btn" id="set-shield">Apri</button></div>
+    <div class="p-group">Prestazioni</div>
+    <div class="set-row"><div><div class="p-title">Memoria e modalità gioco</div><div class="p-sub">Quanto consuma ogni scheda e come alleggerirla</div></div>
+      <button class="btn" id="set-perf">Apri</button></div>
     <div class="p-group">Aspetto</div>
     <div class="set-row" style="display:block"><div class="p-title" style="margin-bottom:10px">Colore neon</div><div class="swatches">${sw}</div></div>
     <div class="set-row"><div class="p-title">Mostra barra dei preferiti</div>
@@ -1478,6 +1576,7 @@ function renderSettingsPanel(body) {
   body.scrollTop = scroll;
   body.querySelector('#upd-action').addEventListener('click', () => (updateState.status === 'ready' ? installUpdate() : api.update.check()));
   body.querySelector('#set-shield').addEventListener('click', () => openPanel('shield'));
+  body.querySelector('#set-perf').addEventListener('click', () => openPanel('perf'));
   body.querySelectorAll('[data-accent]').forEach((el) => el.addEventListener('click', () => saveSetting({ accent: el.dataset.accent })));
   body.querySelector('#set-bbar').addEventListener('change', (e) => saveSetting({ showBookmarksBar: e.target.checked }));
   body.querySelector('#set-anim').addEventListener('change', (e) => saveSetting({ animations: e.target.checked }));
@@ -1495,10 +1594,13 @@ async function saveSetting(patch) {
   if (currentPanel === 'settings') renderPanel();
 }
 
+// Niente animazioni se sono spente nelle opzioni o se è attiva la modalità gioco.
+function applyMotion() { document.body.classList.toggle('no-anim', settings.animations === false || gameMode); }
+
 function applySettings() {
   document.body.className = document.body.className.replace(/accent-\S+/g, '').trim();
   document.body.classList.add(`accent-${settings.accent || 'cyber'}`);
-  document.body.classList.toggle('no-anim', settings.animations === false);
+  applyMotion();
   document.body.classList.toggle('no-bbar', !settings.showBookmarksBar);
   $('#address').placeholder = `Cerca con ${engine().name} o digita un URL`;
   if (activeTab()?.url === NEWTAB) renderNewTab();
@@ -1507,7 +1609,7 @@ function applySettings() {
 async function setGlobalShield(on) {
   shield = await api.adblock.setGlobal(on);
   updateShield();
-  toast(on ? '🛡 Blocco pubblicità attivato' : 'Blocco pubblicità disattivato');
+  toast(on ? 'Blocco pubblicità attivato' : 'Blocco pubblicità disattivato');
   reloadActive();
 }
 
@@ -1531,7 +1633,7 @@ function updateText() {
 function renderUpdate() {
   const btn = $('#btn-update');
   const ready = updateState.status === 'ready';
-  if (ready && btn.hidden) toast(`✨ Neonix ${updateState.version} è pronto: clicca "Aggiorna"`);
+  if (ready && btn.hidden) toast(`Neonix ${updateState.version} è pronto: clicca "Aggiorna"`);
   btn.hidden = !ready;
   btn.title = ready ? `Installa Neonix ${updateState.version} (riapre le tue schede)` : '';
   if (currentPanel === 'settings') renderPanel();
@@ -1584,6 +1686,14 @@ function runShortcut(name) {
   const t = activeTab();
   switch (name) {
     case 'new-tab': createTab(NEWTAB); break;
+    case 'private-tab': newPrivateTab(); break;
+    case 'palette': if (paletteOpen()) closePalette(); else openPalette(); break;
+    case 'performance': openPanel('perf'); break;
+    case 'game-mode': toggleGameMode(); break;
+    case 'split': toggleSplit(); break;
+    case 'pip': togglePip(); break;
+    case 'screenshot': takeScreenshot(); break;
+    case 'sleep-others': sleepOthers(); break;
     case 'close-tab': if (t) closeTab(t.id); break;
     case 'reopen-tab': reopenTab(); break;
     case 'focus-address': $('#address').focus(); $('#address').select(); break;
@@ -1622,7 +1732,11 @@ function runShortcut(name) {
 function shortcutFromEvent(e) {
   const k = e.key.toLowerCase();
   const ctrl = e.ctrlKey || e.metaKey;
-  if (ctrl && e.shiftKey && k === 't') return 'reopen-tab';
+  if (ctrl && e.shiftKey) {
+    const map = { t: 'reopen-tab', n: 'private-tab', s: 'screenshot', p: 'pip', g: 'game-mode', e: 'performance' };
+    if (map[k]) return map[k];
+  }
+  if (ctrl && !e.shiftKey && !e.altKey && e.code === 'Space') return 'palette';
   if (ctrl && k === 'tab') return e.shiftKey ? 'prev-tab' : 'next-tab';
   if (ctrl && !e.shiftKey && !e.altKey) {
     const map = { t: 'new-tab', n: 'new-tab', w: 'close-tab', l: 'focus-address', r: 'reload', f: 'find', d: 'bookmark', b: 'bookmarks', h: 'history', j: 'downloads', '+': 'zoom-in', '=': 'zoom-in', '-': 'zoom-out', 0: 'zoom-reset' };
@@ -1641,7 +1755,8 @@ function shortcutFromEvent(e) {
 function bindUi() {
   $('#btn-newtab').addEventListener('click', () => createTab(NEWTAB));
   $('#nt-customize').addEventListener('click', () => { openCustomize.scroll = 0; openCustomize(); });
-  $('#modal-scrim').addEventListener('click', closeModal);
+  $('#modal-scrim').addEventListener('click', () => { closeModal(); closePalette(); });
+  bindExtras();
   $('#titlebar').addEventListener('dblclick', (e) => { if (e.target.id === 'tabs' || e.target.id === 'tabstrip') createTab(NEWTAB); });
   $('#btn-back').addEventListener('click', () => {
     const t = activeTab();
@@ -1707,6 +1822,7 @@ function bindUi() {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveSugg(1); } else if (e.key === 'ArrowUp') { e.preventDefault(); moveSugg(-1); } else if (e.key === 'Enter') {
       e.preventDefault();
       const it = suggItems[suggSel];
+      if (it?.fill) { addr.value = it.fill; updateSuggestions(); return; }
       const value = addr.value;
       closeSuggestions();
       if (e.altKey) createTab(toUrl(it ? it.url : value), { afterActive: true }); else navigate(it ? it.url : value);
@@ -1747,6 +1863,7 @@ function bindUi() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if ($('#modal').classList.contains('open')) { closeModal(); return; }
+      if (paletteOpen()) { closePalette(); return; }
       if (document.querySelector('.popover.open')) { closePops(); return; }
       if ($('#panel').classList.contains('open')) closePanel();
     }
@@ -1755,14 +1872,14 @@ function bindUi() {
   });
   let resizeRaf;
   window.addEventListener('resize', () => { cancelAnimationFrame(resizeRaf); resizeRaf = requestAnimationFrame(renderTabs); closePops(); });
-  setInterval(() => { if (activeTab()?.url === NEWTAB) updateClock(); }, 15000);
+  setInterval(() => { if (activeTab()?.url === NEWTAB && !document.hidden) { updateClock(); updateNtStats(); } }, 10000);
 
   // Eventi dal processo principale
   api.onShortcut(runShortcut);
-  api.onOpenTab(({ url, background }) => createTab(url, { background: !!background, afterActive: true }));
-  api.onSearch((q) => createTab(toUrl(q), { afterActive: true }));
+  api.onOpenTab(({ url, background, private: priv }) => createTab(url, { background: !!background, afterActive: true, private: !!priv }));
+  api.onSearch((q, priv) => createTab(toUrl(q), { afterActive: true, private: !!priv }));
   api.onPopupBlocked(({ url }) => {
-    toast(`🛡 Popup pubblicitario bloccato (${hostOf(url) || 'sito sconosciuto'})`);
+    toast(`Popup pubblicitario bloccato (${hostOf(url) || 'sito sconosciuto'})`);
     replay($('#btn-shield'), 'bump');
   });
   api.win.onFullscreen((on) => document.body.classList.toggle('fullscreen', on));
@@ -1774,7 +1891,7 @@ function bindUi() {
     // Aggiorna il pannello Scudo, ma non mentre si sta scrivendo nelle regole.
     if (currentPanel === 'shield' && document.activeElement?.id !== 'sh-rules') renderPanel();
   });
-  api.adblock.onElementBlocked(({ host }) => toast(`🛡 Elemento bloccato su ${host}. Puoi annullare dal pannello Scudo → Regole personalizzate`));
+  api.adblock.onElementBlocked(({ host }) => toast(`Elemento bloccato su ${host}. Puoi annullare dal pannello Scudo → Regole personalizzate`));
   api.adblock.onBlocked(({ perTab, total }) => {
     shield.total = total;
     let bumped = false;
@@ -1797,7 +1914,7 @@ function bindUi() {
       btn.querySelector('.dl-ring circle').style.strokeDashoffset = String(97.4 * (1 - pct));
     } else {
       btn.classList.remove('active');
-      if (d.state === 'completed') { btn.classList.add('done'); toast(`✔ Download completato: ${d.filename}`); }
+      if (d.state === 'completed') { btn.classList.add('done'); toast(`Download completato: ${d.filename}`); }
     }
     if (currentPanel === 'downloads') renderPanel();
   });
@@ -1816,7 +1933,8 @@ function bindUi() {
   if (saved.length) {
     let activeTabId = null;
     for (const s of saved) {
-      const t = createTab(s.url, { background: true, lazy: true, title: s.title });
+      const t = createTab(s.url, { background: true, lazy: true, title: s.title, pinned: !!s.pinned });
+      t.favicon = s.favicon || '';
       if (s.active) activeTabId = t.id;
     }
     activate(activeTabId || tabs[tabs.length - 1].id);

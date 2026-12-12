@@ -94,10 +94,18 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   // YouTube passa al player una funzione "onAbnormalityDetected" che blocca il video
   // quando si accorge dell'adblock: la sostituiamo con una che non fa niente.
   try {
+    // Leggere il testo di una funzione costa: ogni funzione si controlla una volta sola.
+    const checked = new WeakMap();
+    const fnText = Function.prototype.toString;
+    const isDetector = (fn) => {
+      let bad = checked.get(fn);
+      if (bad === undefined) { bad = fnText.call(fn).includes('onAbnormalityDetected'); checked.set(fn, bad); }
+      return bad;
+    };
     window.Promise.prototype.then = new Proxy(window.Promise.prototype.then, {
       apply: (fn, self, args) => {
         try {
-          if (typeof args[0] === 'function' && Function.prototype.toString.call(args[0]).includes('onAbnormalityDetected')) args[0] = function () {};
+          if (typeof args[0] === 'function' && isDetector(args[0])) args[0] = function () {};
         } catch (e) {}
         return Reflect.apply(fn, self, args);
       },
@@ -244,7 +252,10 @@ const YOUTUBE_AD_SKIPPER = `(() => {
       }, ms));
     }
   };
-  setInterval(tick, 100);
+  // Il controllo continuo serve solo durante un annuncio; per il resto bastano gli eventi qui
+  // sotto, con un controllo di sicurezza più lento.
+  let slow = 0;
+  setInterval(() => { if (skipping || ++slow % 5 === 0) tick(); }, 100);
   // Reagisce subito quando il video dell'annuncio si carica (gli eventi media non risalgono,
   // ma si intercettano in fase di cattura).
   ['loadedmetadata', 'playing'].forEach((ev) => document.addEventListener(ev, tick, true));

@@ -54,6 +54,11 @@ La versione portatile non si aggiorna da sola.
   - liste EasyList, EasyList Italia, uBlock Origin, EasyPrivacy e Peter Lowe, aggiornate da sole ogni 3 giorni o con "Aggiorna liste".
 - **Preferiti** (★ o Ctrl+D) con barra dei preferiti; **cronologia** con ricerca; **download** con avanzamento, pausa e annullamento (i file vanno nella cartella Download).
 - **Opzioni**: 6 colori neon (compreso RGB animato), motore di ricerca (Google, DuckDuckGo, Bing, Brave, Ecosia), riapertura delle schede all'avvio, animazioni on/off e cancellazione dei dati di navigazione.
+- **Prestazioni** (Ctrl+Maiusc+E): RAM e processore di ogni scheda. Le schede non usate da 15 minuti vanno in pausa da sole e si riaprono dove le avevi lasciate.
+- **Modalità gioco** (Ctrl+Maiusc+G): mette in pausa le schede, ferma le animazioni e dà la precedenza al gioco.
+- **Comandi rapidi** (Ctrl+Spazio): un'unica casella per comandi, schede, preferiti e cronologia.
+- **Schede private** (Ctrl+Maiusc+N), **schede fissate**, **schermo diviso**, **video in finestrella** (Ctrl+Maiusc+P) e **schermata della pagina** (Ctrl+Maiusc+S).
+- **Ricerca diretta nei siti**: `@yt`, `@twitch`, `@steam`, `@reddit`, `@wiki`, `@amazon`, `@maps`, `@img` seguiti da cosa cercare.
 - Trova nella pagina (Ctrl+F), zoom (Ctrl + / − / 0), schermo intero (F11), visore PDF e menu del tasto destro.
 
 ## Scorciatoie

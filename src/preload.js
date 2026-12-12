@@ -38,11 +38,17 @@ contextBridge.exposeInMainWorld('neonix', {
   data: { clear: invoke('data:clear') },
   win: {
     toggleFullscreen: invoke('window:toggle-fullscreen'),
-    setOverlay: invoke('window:set-overlay'),
     onFullscreen: on('window:fullscreen'),
   },
   app: { initialUrls: invoke('app:initial-urls'), version: invoke('app:version') },
   update: { state: invoke('update:state'), check: invoke('update:check'), install: invoke('update:install'), onState: on('update:state') },
+  tab: {
+    sleep: invoke('tab:sleep'), forget: (token) => ipcRenderer.send('tab:forget', token),
+    pip: invoke('tab:pip'), screenshot: invoke('tab:screenshot'),
+  },
+  priv: { open: invoke('private:open'), end: invoke('private:end') },
+  perf: invoke('perf:get'),
+  gameMode: invoke('game:set'),
   onOpenTab: on('tabs:open'),
   onPopupBlocked: on('popup:blocked'),
   onSearch: on('tabs:search'),
