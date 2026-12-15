@@ -25,6 +25,7 @@ function setupUpdater(send) {
   autoUpdater.autoDownload = true; // scarica in background, installa solo quando clicchi
   autoUpdater.autoInstallOnAppQuit = true; // oppure alla prossima chiusura di Neonix
   autoUpdater.logger = null;
+  autoUpdater.disableWebInstaller = true;
 
   autoUpdater.on('checking-for-update', () => update({ status: 'checking', error: null }));
   autoUpdater.on('update-available', (info) => update({ status: 'downloading', version: info.version, percent: 0 }));
@@ -35,8 +36,10 @@ function setupUpdater(send) {
 
   const check = () => autoUpdater.checkForUpdates().catch(() => { /* gestito da 'error' */ });
 
+  // Si controlla anche con un aggiornamento già pronto: se nel frattempo ne è uscito uno più
+  // nuovo, si scarica quello.
   ipcMain.handle('update:check', async () => {
-    if (state.status !== 'downloading' && state.status !== 'ready') await check();
+    if (state.status !== 'downloading') await check();
     return { ...state, supported };
   });
   ipcMain.handle('update:install', () => {

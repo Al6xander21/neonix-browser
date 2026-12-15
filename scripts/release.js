@@ -32,7 +32,9 @@ if (!repoExists) {
 
 // 3. Configurazione di pubblicazione e nuova versione
 const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
-pkg.build.publish = [{ provider: 'github', owner, repo: REPO_NAME, releaseType: 'release' }];
+// Neonix legge latest.yml direttamente dall'ultima release: è aggiornato appena la release è
+// pubblicata (l'elenco delle release che usa il metodo "github" arriva con minuti di ritardo).
+pkg.build.publish = [{ provider: 'generic', url: `https://github.com/${owner}/${REPO_NAME}/releases/latest/download` }];
 const bump = ['major', 'minor', 'patch'].includes(process.argv[2]) ? process.argv[2] : 'patch';
 const [ma, mi, pa] = pkg.version.split('.').map(Number);
 pkg.version = bump === 'major' ? `${ma + 1}.0.0` : bump === 'minor' ? `${ma}.${mi + 1}.0` : `${ma}.${mi}.${pa + 1}`;
