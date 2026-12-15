@@ -477,24 +477,35 @@ function drawTabs() {
       audio.innerHTML = icon(audioKey);
       audio.title = t.muted ? 'Riattiva audio scheda' : 'Disattiva audio scheda';
     }
-    // Inserisce/sposta solo se fuori posto, così non riparte nessuna animazione.
+    // Inserisce/sposta solo se fuori posto, così non riparte nessuna animazione. Durante un
+    // trascinamento l'ordine lo decide il mouse: spostare la scheda le farebbe perdere il mouse.
     if (slot === el) slot = nextLive(el.nextElementSibling);
-    else box.insertBefore(el, slot);
+    else if (!tabDrag) box.insertBefore(el, slot);
   });
 }
 
 // Trascinamento delle schede: la scheda segue il mouse, le altre scivolano al loro posto.
+// Gli eventi si ascoltano sulla finestra: anche se la scheda perde il mouse (spostandola nel
+// DOM o uscendo dalla barra) il rilascio arriva sempre e il trascinamento si chiude.
+let tabDrag = null; // funzione che chiude il trascinamento in corso
+
 function bindTabDrag(el, id) {
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || e.target.closest('.tab-close, .tab-audio')) return;
+    tabDrag?.(); // un trascinamento rimasto a metà si chiude prima di iniziarne un altro
     activate(id);
     hideHoverCard(true);
     const box = $('#tabs');
     const startX = e.clientX;
     let base = startX;
     let dragging = false;
-    try { el.setPointerCapture(e.pointerId); } catch { /* evento sintetico */ }
+    const capture = () => { try { el.setPointerCapture(e.pointerId); } catch { /* evento sintetico */ } };
+    capture();
 
+    const settle = (node, ms) => {
+      clearTimeout(node.settleTimer);
+      node.settleTimer = setTimeout(() => { node.style.transition = ''; }, ms + 40);
+    };
     const slide = (other, fromLeft) => {
       const dx = fromLeft - other.offsetLeft;
       other.style.transition = 'none';
@@ -502,24 +513,24 @@ function bindTabDrag(el, id) {
       void other.offsetWidth;
       other.style.transition = 'transform 180ms cubic-bezier(.16,1,.3,1)';
       other.style.transform = '';
-      other.addEventListener('transitionend', () => { other.style.transition = ''; }, { once: true });
+      settle(other, 180);
     };
+    const clamp = (x) => Math.max(-el.offsetLeft + 4, Math.min(box.clientWidth - el.offsetLeft - el.offsetWidth - 4, x));
 
     const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      if (!(ev.buttons & 1)) { up(); return; } // pulsante già rilasciato fuori dalla finestra
       if (!dragging) {
         if (Math.abs(ev.clientX - startX) < 6) return;
         dragging = true;
         el.classList.add('dragging');
+        document.body.classList.add('resizing'); // le pagine non rubano il mouse
       }
-      const minDx = -el.offsetLeft + 4;
-      const maxDx = box.clientWidth - el.offsetLeft - el.offsetWidth - 4;
-      let dx = Math.max(minDx, Math.min(maxDx, ev.clientX - base));
-      const center = el.offsetLeft + dx + el.offsetWidth / 2;
-      const siblings = () => [...box.children].filter((c) => !c.classList.contains('closing'));
-      let list = siblings();
-      let idx = list.indexOf(el);
-      const next = list[idx + 1];
-      const prev = list[idx - 1];
+      const center = el.offsetLeft + clamp(ev.clientX - base) + el.offsetWidth / 2;
+      const live = (n) => { while (n && n.classList.contains('closing')) n = n.nextElementSibling; return n; };
+      const liveBack = (n) => { while (n && n.classList.contains('closing')) n = n.previousElementSibling; return n; };
+      const next = live(el.nextElementSibling);
+      const prev = liveBack(el.previousElementSibling);
       const samePin = (other) => !!other && other.classList.contains('pinned') === el.classList.contains('pinned');
       if (samePin(next) && center > next.offsetLeft + next.offsetWidth / 2) {
         const old = next.offsetLeft;
@@ -529,30 +540,33 @@ function bindTabDrag(el, id) {
         moveTabInArray(id, 1);
       } else if (samePin(prev) && center < prev.offsetLeft + prev.offsetWidth / 2) {
         const old = prev.offsetLeft;
-        box.insertBefore(el, prev);
+        box.insertBefore(prev, el.nextSibling); // si sposta l'altra scheda, non quella trascinata
         base -= prev.offsetWidth;
         slide(prev, old);
         moveTabInArray(id, -1);
       }
-      list = siblings(); idx = list.indexOf(el);
-      dx = Math.max(-el.offsetLeft + 4, Math.min(box.clientWidth - el.offsetLeft - el.offsetWidth - 4, ev.clientX - base));
-      el.style.transform = `translateX(${dx}px)`;
+      el.style.transform = `translateX(${clamp(ev.clientX - base)}px)`;
     };
 
     const up = () => {
-      el.removeEventListener('pointermove', move);
-      el.removeEventListener('pointerup', up);
-      el.removeEventListener('pointercancel', up);
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', up, true);
+      window.removeEventListener('pointercancel', up, true);
+      if (tabDrag === up) tabDrag = null;
+      try { el.releasePointerCapture(e.pointerId); } catch { /* già rilasciato */ }
+      document.body.classList.remove('resizing');
       if (!dragging) return;
       el.classList.remove('dragging');
       el.style.transition = 'transform 200ms cubic-bezier(.16,1,.3,1)';
       el.style.transform = '';
-      el.addEventListener('transitionend', () => { el.style.transition = ''; }, { once: true });
+      settle(el, 200);
+      renderTabs();
       saveSession();
     };
-    el.addEventListener('pointermove', move);
-    el.addEventListener('pointerup', up);
-    el.addEventListener('pointercancel', up);
+    tabDrag = up;
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
   });
 }
 
