@@ -761,69 +761,215 @@ function renderBookmarksBar() {
   });
 }
 
-// ------------------------------------------------------------------ suggerimenti barra indirizzi
+// ------------------------------------------------------------------ suggerimenti di ricerca
+// Valgono sia per la barra degli indirizzi sia per la casella della Nuova scheda.
+// Mentre scrivi: ricerche già fatte, previsioni del motore di ricerca, preferiti e cronologia.
+// Se hai già visitato un sito o fatto una ricerca che inizia così, il resto viene proposto
+// direttamente nella casella (selezionato): Invio lo accetta, continuare a scrivere lo sostituisce.
 
 let suggItems = [];
 let suggSel = -1;
 let suggToken = 0;
+let suggInput = null; // casella che sta mostrando i suggerimenti
+let suggTyped = ''; // testo scritto davvero, senza il completamento proposto
+let remoteTimer = 0;
 
-async function updateSuggestions() {
-  const input = $('#address');
-  const q = input.value.trim();
-  const box = $('#suggestions');
-  if (!q) { closeSuggestions(); return; }
-  const token = ++suggToken;
-  const hist = await api.history.get(q, 60);
-  if (token !== suggToken) return;
+const suggBox = (input) => (input.id === 'nt-input' ? $('#nt-sugg') : $('#suggestions'));
+const suggWrap = (input) => (input.id === 'nt-input' ? $('#nt-search') : $('#omnibox'));
+const SEARCH_PAGE = /^https:\/\/(www\.)?(google\.[a-z.]+\/search|bing\.com\/search|duckduckgo\.com\/\?|search\.brave\.com\/search|ecosia\.org\/search)[?&]?.*\bq=/;
+const searchUrl = (text) => engine().url + encodeURIComponent(text);
+const bareUrl = (url) => url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
+
+// Completamento in linea: prima i siti visitati (indirizzo), poi le ricerche già fatte.
+function inlineCompletion(q, hist, past) {
   const ql = q.toLowerCase();
-  const seen = new Set();
-  const items = [];
-  const direct = toUrl(q);
-  const site = siteSearch(q);
-  const isSearch = !!site || direct.startsWith(engine().url);
-  if (/^@\w*$/.test(q)) {
-    // "@" da sola elenca i siti in cui si può cercare direttamente.
-    for (const [k, [name]] of Object.entries(SITE_SEARCH)) if (`@${k}`.startsWith(ql)) items.push({ kind: 'search', fill: `@${k} `, title: `@${k}`, sub: `Cerca su ${name}` });
-  }
-  if (!items.length) items.push({ kind: isSearch ? 'search' : 'go', url: direct, title: site ? site.text : q, sub: site ? `Cerca su ${site.name}` : isSearch ? `Cerca con ${engine().name}` : 'Vai al sito' });
-  for (const b of bookmarks) {
-    if (items.length >= 7) break;
-    if ((b.url.toLowerCase().includes(ql) || b.title.toLowerCase().includes(ql)) && !seen.has(b.url)) {
-      seen.add(b.url); items.push({ kind: 'bookmark', url: b.url, title: b.title, sub: b.url.replace(/^https?:\/\/(www\.)?/, ''), favicon: b.favicon });
+  if (ql.length < 2 || /\s/.test(ql) && !past.length) return null;
+  if (!/\s/.test(ql)) {
+    for (const u of [...bookmarks.map((b) => b.url), ...hist.map((h) => h.url)]) {
+      const host = hostOf(u).replace(/^www\./, '');
+      if (host.startsWith(ql) && host !== ql) return { text: host, url: `https://${host}`, kind: 'go' };
     }
   }
-  for (const h of hist) {
-    if (items.length >= 7) break;
-    if (seen.has(h.url)) continue;
-    seen.add(h.url); items.push({ kind: 'history', url: h.url, title: h.title || h.url, sub: h.url.replace(/^https?:\/\/(www\.)?/, ''), favicon: h.favicon });
-  }
-  suggItems = items;
-  suggSel = 0;
-  box.innerHTML = items.map((it, i) => `
-    <div class="sugg${i === 0 ? ' sel' : ''}" data-i="${i}">
-      ${it.kind === 'search' ? icon('search') : it.kind === 'bookmark' ? icon('star') : it.kind === 'go' ? icon('globe') : icon('history')}
-      <span class="s-title">${esc(it.title)}</span><span class="s-url">${esc(it.sub)}</span>
-    </div>`).join('');
-  box.querySelectorAll('.sugg').forEach((el) => {
-    el.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      const it = suggItems[Number(el.dataset.i)];
-      if (it.fill) { input.value = it.fill; updateSuggestions(); return; }
-      closeSuggestions();
-      navigate(it.url);
-      $('#address').blur();
-    });
-    el.addEventListener('mousemove', () => { suggSel = Number(el.dataset.i); markSugg(); });
-  });
-  $('#omnibox').classList.add('expanded');
+  const p = past.find((s) => s.toLowerCase().startsWith(ql) && s.length > q.length);
+  return p ? { text: p, url: searchUrl(p), kind: 'past' } : null;
 }
 
-function closeSuggestions() { $('#omnibox').classList.remove('expanded'); suggItems = []; suggSel = -1; }
-function markSugg() { document.querySelectorAll('.sugg').forEach((el, i) => el.classList.toggle('sel', i === suggSel)); }
+async function updateSuggestions(e) {
+  const input = e?.target instanceof HTMLInputElement ? e.target : suggInput || $('#address');
+  suggInput = input;
+  // Se c'è un completamento selezionato, il testo scritto è quello prima della selezione.
+  const typed = input.selectionStart < input.value.length && input.selectionEnd === input.value.length
+    ? input.value.slice(0, input.selectionStart) : input.value;
+  suggTyped = typed;
+  const q = typed.trim();
+  const token = ++suggToken;
+  clearTimeout(remoteTimer);
+  const [hist, sug] = await Promise.all([q ? api.history.get(q, 60) : [], api.search.suggest(q, settings.searchEngine, false)]);
+  if (token !== suggToken) return;
+  if (!q && !sug.past.length) { closeSuggestions(); return; }
+
+  // Proposta in linea solo mentre si aggiungono caratteri (non cancellando) e con il cursore in fondo.
+  const adding = e?.inputType?.startsWith('insert') && input.selectionStart === input.value.length;
+  const inline = adding ? inlineCompletion(q, hist, sug.past) : null;
+  if (inline && typed.trimStart() === q) {
+    input.value = typed + inline.text.slice(q.length);
+    input.setSelectionRange(typed.length, input.value.length);
+  }
+  const ctx = { q, hist, past: sug.past, remote: [], inline };
+  drawSuggestions(input, ctx);
+  // Le previsioni arrivano da internet: si chiedono solo dopo una breve pausa nella scrittura.
+  if (q && settings.searchSuggest !== false && !/^@/.test(q)) {
+    remoteTimer = setTimeout(async () => {
+      const r = await api.search.suggest(q, settings.searchEngine, true);
+      if (token !== suggToken || !r.remote.length) return;
+      ctx.remote = r.remote;
+      drawSuggestions(input, ctx, true);
+    }, 120);
+  }
+}
+
+function drawSuggestions(input, { q, hist, past, remote, inline }, keepSel = false) {
+  const ql = q.toLowerCase();
+  const items = [];
+  const seen = new Set();
+  const push = (it) => { const k = it.dedupe || it.url; if (seen.has(k)) return; seen.add(k); items.push(it); };
+  const searchItem = (kind, text) => ({ kind, url: searchUrl(text), title: text, dedupe: `s:${text.toLowerCase()}` });
+
+  if (!q) {
+    // Casella vuota: le ultime ricerche.
+    for (const p of past) push({ ...searchItem('past', p), sub: 'Ricerca recente' });
+  } else if (/^@\w*$/.test(q)) {
+    // "@" da sola elenca i siti in cui si può cercare direttamente.
+    for (const [k, [name]] of Object.entries(SITE_SEARCH)) if (`@${k}`.startsWith(ql)) items.push({ kind: 'search', fill: `@${k} `, title: `@${k}`, sub: `Cerca su ${name}` });
+  } else {
+    if (inline) push({ ...inline, title: inline.text, sub: inline.kind === 'go' ? 'Vai al sito' : 'Già cercato', dedupe: inline.kind === 'go' ? inline.url : `s:${inline.text.toLowerCase()}` });
+    const direct = toUrl(q);
+    const site = siteSearch(q);
+    const isSearch = !!site || direct.startsWith(engine().url);
+    push({ typed: true, kind: isSearch ? 'search' : 'go', url: direct, title: site ? site.text : q, sub: site ? `Cerca su ${site.name}` : isSearch ? `Cerca con ${engine().name}` : 'Vai al sito', dedupe: isSearch && !site ? `s:${ql}` : direct });
+    for (const p of past) push({ ...searchItem('past', p), sub: 'Già cercato' });
+    // Spazio per i siti: le previsioni non ne prendono più di 5.
+    for (const r of remote.slice(0, 5)) if (r.toLowerCase() !== ql) push(searchItem('predict', r));
+    for (const b of bookmarks) {
+      if (items.length >= 10) break;
+      if (b.url.toLowerCase().includes(ql) || b.title.toLowerCase().includes(ql)) push({ kind: 'bookmark', url: b.url, title: b.title, sub: bareUrl(b.url), favicon: b.favicon });
+    }
+    for (const h of hist) {
+      if (items.length >= 10) break;
+      if (SEARCH_PAGE.test(h.url)) continue; // le ricerche sono già tra quelle fatte
+      push({ kind: 'history', url: h.url, title: h.title || h.url, sub: bareUrl(h.url), favicon: h.favicon });
+    }
+  }
+  if (!items.length) { closeSuggestions(); return; }
+
+  const prevUrl = keepSel && suggSel > 0 ? suggItems[suggSel]?.url : null;
+  suggItems = items;
+  suggSel = prevUrl ? Math.max(0, items.findIndex((it) => it.url === prevUrl)) : q ? 0 : -1;
+  const ico = { search: 'search', predict: 'search', past: 'history', bookmark: 'star', go: 'globe', history: 'globe' };
+  // Nelle previsioni la parte che non hai ancora scritto è in evidenza.
+  const label = (it) => (it.kind === 'predict' && it.title.toLowerCase().startsWith(ql)
+    ? `${esc(it.title.slice(0, q.length))}<b>${esc(it.title.slice(q.length))}</b>` : esc(it.title));
+  const box = suggBox(input);
+  box.innerHTML = items.map((it, i) => `
+    <div class="sugg ${it.kind}${i === suggSel ? ' sel' : ''}" data-i="${i}" role="option">
+      ${it.kind === 'history' && it.favicon ? `<img src="${esc(it.favicon)}" alt="">` : icon(ico[it.kind])}
+      <span class="s-title">${label(it)}</span>${it.sub ? `<span class="s-url">${esc(it.sub)}</span>` : ''}
+      ${it.kind === 'past' ? `<button class="s-del" tabindex="-1" title="Rimuovi dalle ricerche fatte">${icon('close')}</button>` : ''}
+    </div>`).join('');
+  box.querySelectorAll('img').forEach((img) => img.addEventListener('error', () => img.replaceWith(htmlToEl(icon('globe'))), { once: true }));
+  suggWrap(input).classList.add('expanded');
+}
+
+const htmlToEl = (html) => { const t = document.createElement('template'); t.innerHTML = html; return t.content.firstChild; };
+
+function bindSuggestBox(input) {
+  const box = suggBox(input);
+  box.addEventListener('mousedown', (e) => {
+    const row = e.target.closest('.sugg');
+    if (!row) return;
+    e.preventDefault(); // la casella non perde il cursore
+    const it = suggItems[Number(row.dataset.i)];
+    if (e.target.closest('.s-del')) { forgetSearch(input, it); return; }
+    if (it.fill) { input.value = it.fill; updateSuggestions({ target: input }); return; }
+    openSuggestion(input, it.url, e.button === 1);
+  });
+  box.addEventListener('mousemove', (e) => {
+    const i = Number(e.target.closest('.sugg')?.dataset.i ?? -1);
+    if (i >= 0 && i !== suggSel) { suggSel = i; markSugg(); }
+  });
+  input.addEventListener('input', updateSuggestions);
+  // Clic nella casella vuota: compaiono le ricerche recenti.
+  input.addEventListener('pointerup', () => { if (!input.value) updateSuggestions({ target: input }); });
+}
+
+function forgetSearch(input, it) {
+  api.search.forget(it.title);
+  input.value = suggTyped;
+  toast('Ricerca rimossa');
+  updateSuggestions({ target: input });
+}
+
+// Tasti comuni alle due caselle. Restituisce true se il tasto è stato gestito.
+function suggestKey(e, input) {
+  const open = suggWrap(input).classList.contains('expanded');
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!open) { updateSuggestions({ target: input }); return true; }
+    moveSugg(e.key === 'ArrowDown' ? 1 : -1);
+    return true;
+  }
+  if ((e.key === 'Tab' || e.key === 'ArrowRight' || e.key === 'End') && input.selectionEnd === input.value.length && input.selectionStart < input.value.length) {
+    // Accetta il completamento proposto.
+    e.preventDefault();
+    input.setSelectionRange(input.value.length, input.value.length);
+    updateSuggestions({ target: input });
+    return true;
+  }
+  if (e.key === 'Delete' && e.shiftKey && open && suggItems[suggSel]?.kind === 'past') {
+    e.preventDefault();
+    forgetSearch(input, suggItems[suggSel]);
+    return true;
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const it = suggItems[suggSel];
+    if (it?.fill) { input.value = it.fill; updateSuggestions({ target: input }); return true; }
+    openSuggestion(input, it && open ? it.url : input.value, e.altKey);
+    return true;
+  }
+  return false;
+}
+
+function openSuggestion(input, target, newTab) {
+  if (!String(target || '').trim()) return;
+  closeSuggestions();
+  if (input.id === 'nt-input') input.value = '';
+  if (newTab) createTab(toUrl(target), { afterActive: true, private: !!activeTab()?.private }); else navigate(target);
+  input.blur();
+}
+
+function closeSuggestions() {
+  clearTimeout(remoteTimer);
+  suggToken++;
+  $('#omnibox').classList.remove('expanded');
+  $('#nt-search').classList.remove('expanded');
+  suggItems = [];
+  suggSel = -1;
+}
+function markSugg() {
+  if (!suggInput) return;
+  suggBox(suggInput).querySelectorAll('.sugg').forEach((el, i) => el.classList.toggle('sel', i === suggSel));
+}
+// Muovendosi con le frecce, nella casella compare il testo della riga scelta (come in Chrome).
 function moveSugg(d) {
   if (!suggItems.length) return;
-  suggSel = (suggSel + d + suggItems.length) % suggItems.length;
+  suggSel = (suggSel + d + suggItems.length + 1) % (suggItems.length + 1);
+  if (suggSel === suggItems.length) suggSel = -1; // oltre l'ultima: torna al testo scritto
   markSugg();
+  const it = suggItems[suggSel];
+  const input = suggInput;
+  input.value = !it || it.typed ? suggTyped : it.fill || (['search', 'past', 'predict'].includes(it.kind) ? it.title : it.kind === 'go' ? it.title : it.url);
+  input.setSelectionRange(input.value.length, input.value.length);
 }
 
 // ------------------------------------------------------------------ scudo adblock
@@ -1562,7 +1708,9 @@ function renderSettingsPanel(body) {
     <div class="set-row"><div><div class="p-title">Riapri le schede all'avvio</div><div class="p-sub">Riprendi da dove avevi lasciato</div></div>
       <label class="switch"><input type="checkbox" id="set-restore" ${settings.restoreSession ? 'checked' : ''}><span></span></label></div>
     <div class="p-group">Privacy</div>
-    <div class="set-row"><div><div class="p-title">Cancella dati di navigazione</div><div class="p-sub">Cookie, cache, accessi ai siti e cronologia</div></div>
+    <div class="set-row"><div><div class="p-title">Previsioni di ricerca</div><div class="p-sub">Mentre scrivi, ${esc(engine().name === 'Google' || engine().name === 'Bing' ? engine().name : 'DuckDuckGo')} suggerisce come completare la ricerca</div></div>
+      <label class="switch"><input type="checkbox" id="set-suggest" ${settings.searchSuggest !== false ? 'checked' : ''}><span></span></label></div>
+    <div class="set-row"><div><div class="p-title">Cancella dati di navigazione</div><div class="p-sub">Cookie, cache, accessi ai siti, cronologia e ricerche fatte</div></div>
       <button class="btn danger" id="set-clear">Cancella</button></div>
     <div class="p-group">Aggiornamenti</div>
     <div class="set-row" style="display:block">
@@ -1581,6 +1729,7 @@ function renderSettingsPanel(body) {
   body.querySelector('#set-bbar').addEventListener('change', (e) => saveSetting({ showBookmarksBar: e.target.checked }));
   body.querySelector('#set-anim').addEventListener('change', (e) => saveSetting({ animations: e.target.checked }));
   body.querySelector('#set-engine').addEventListener('change', (e) => saveSetting({ searchEngine: e.target.value }));
+  body.querySelector('#set-suggest').addEventListener('change', (e) => saveSetting({ searchSuggest: e.target.checked }));
   body.querySelector('#set-restore').addEventListener('change', (e) => saveSetting({ restoreSession: e.target.checked }));
   body.querySelector('#set-clear').addEventListener('click', async () => {
     if (!confirm('Cancellare cookie, cache e cronologia? Verrai disconnesso dai siti.')) return;
@@ -1817,28 +1966,23 @@ function bindUi() {
     setTimeout(() => addr.select(), 0);
   });
   addr.addEventListener('blur', () => { $('#omnibox').classList.remove('focus'); closeSuggestions(); updateAddress(); });
-  addr.addEventListener('input', updateSuggestions);
+  bindSuggestBox(addr);
   addr.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); moveSugg(1); } else if (e.key === 'ArrowUp') { e.preventDefault(); moveSugg(-1); } else if (e.key === 'Enter') {
-      e.preventDefault();
-      const it = suggItems[suggSel];
-      if (it?.fill) { addr.value = it.fill; updateSuggestions(); return; }
-      const value = addr.value;
-      closeSuggestions();
-      if (e.altKey) createTab(toUrl(it ? it.url : value), { afterActive: true }); else navigate(it ? it.url : value);
-      addr.blur();
-    } else if (e.key === 'Escape') {
+    if (suggestKey(e, addr)) return;
+    if (e.key === 'Escape') {
       closeSuggestions(); addr.value = displayUrl(activeTab()?.url); addr.blur(); activeTab()?.webview?.focus();
     }
   });
 
   // Ricerca nella nuova scheda
-  $('#nt-search').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const v = $('#nt-input').value;
-    $('#nt-input').value = '';
-    navigate(v);
+  const nti = $('#nt-input');
+  $('#nt-search').addEventListener('submit', (e) => e.preventDefault());
+  bindSuggestBox(nti);
+  nti.addEventListener('keydown', (e) => {
+    if (suggestKey(e, nti)) return;
+    if (e.key === 'Escape') { closeSuggestions(); nti.value = ''; }
   });
+  nti.addEventListener('blur', closeSuggestions);
 
   // Popover scudo
   $('#sp-global').addEventListener('change', (e) => setGlobalShield(e.target.checked));

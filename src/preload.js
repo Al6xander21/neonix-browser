@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('neonix', {
     onBlocked: on('adblock:blocked'),
   },
   bookmarks: { get: invoke('bookmarks:get'), toggle: invoke('bookmarks:toggle'), remove: invoke('bookmarks:remove'), onChange: on('bookmarks:changed') },
+  search: { suggest: invoke('search:suggest'), forget: invoke('search:forget') },
   history: { add: invoke('history:add'), update: invoke('history:update'), get: invoke('history:get'), remove: invoke('history:remove'), clear: invoke('history:clear') },
   downloads: {
     get: invoke('downloads:get'), open: invoke('downloads:open'), show: invoke('downloads:show'),

@@ -46,7 +46,7 @@ La versione portatile non si aggiorna da sola.
 ## Funzioni
 
 - **Schede multiple**: trascinale per riordinarle; clic centrale per chiuderle; Ctrl+Shift+T riapre l'ultima chiusa.
-- **Barra indirizzi intelligente**: digita un sito o una ricerca, con suggerimenti da preferiti e cronologia.
+- **Suggerimenti mentre scrivi** (barra indirizzi e Nuova scheda): ricerche già fatte, previsioni del motore di ricerca, preferiti e cronologia. Se hai già visitato un sito o fatto una ricerca che inizia così, Neonix la completa per te: Invio la accetta, Tab la conferma e continui a scrivere. Con Maiusc+Canc o la × togli una ricerca dall'elenco. Le previsioni si spengono da Opzioni → Privacy.
 - **Scudo anti‑pubblicità** (pulsante con lo scudo accanto alla barra indirizzi):
   - interruttore globale on/off;
   - interruttore "Blocca su questo sito" per disattivarlo solo sul sito aperto;

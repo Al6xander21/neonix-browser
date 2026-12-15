@@ -205,6 +205,13 @@ body.no-anim *, body.no-anim *::before, body.no-anim *::after { animation: none 
 .sugg:hover { background: rgba(255, 255, 255, .04); }
 .sugg.sel { background: var(--surface-2); }
 .sugg.sel::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; background: var(--a1); }
+.sugg .s-title b { font-weight: 700; }
+.sugg.predict .s-title { max-width: none; }
+.sugg.past > svg { color: var(--a1); }
+.s-del { margin-left: auto; width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; flex: none; color: var(--text-3); opacity: 0; transition: opacity var(--fast), background-color var(--fast); }
+.s-del svg { width: 13px; height: 13px; }
+.sugg:hover .s-del, .sugg.sel .s-del { opacity: 1; }
+.s-del:hover { background: var(--surface-3); color: var(--text); }
 
 /* scudo: icona con badge tipo estensione */
 .shield-btn { color: var(--text-3); }
@@ -304,6 +311,7 @@ body.fullscreen #titlebar, body.fullscreen #toolbar, body.fullscreen #bookmarks-
 .nt-private { display: none; margin: 0; padding: 9px 16px; border-radius: 8px; background: rgba(183, 155, 255, .14); color: #d5c6ff; }
 #newtab.private .nt-private { display: block; }
 #nt-search {
+  position: relative; z-index: 5;
   width: min(600px, 92%); height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 18px;
   background: var(--surface); border-radius: 24px; flex: none;
   transition: background-color var(--fast), box-shadow var(--med);
@@ -314,6 +322,15 @@ body.fullscreen #titlebar, body.fullscreen #toolbar, body.fullscreen #bookmarks-
 #nt-input { flex: 1; background: none; border: 0; outline: none; font-size: 15px; user-select: text; }
 #nt-input::placeholder { color: var(--text-3); }
 .nt-engine { color: var(--text-3); font-size: 12px; }
+/* tendina dei suggerimenti sotto la casella della Nuova scheda */
+#nt-sugg {
+  position: absolute; left: 0; right: 0; top: calc(100% + 6px); padding: 6px 0; display: none; text-align: left;
+  background: var(--popover); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--shadow-pop);
+}
+#nt-search.expanded #nt-sugg { display: block; animation: drop var(--med) var(--ease-out); }
+@keyframes drop { from { opacity: 0; transform: translateY(-4px); } }
+#nt-sugg .sugg { height: 40px; padding: 0 18px; font-size: 14.5px; }
+#nt-sugg .sugg > svg { width: 18px; height: 18px; }
 #nt-tiles { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; width: min(580px, 94%); }
 .tile { position: relative; width: 112px; height: 112px; border-radius: 12px; transition: background-color var(--fast); }
 .tile:hover { background: rgba(255, 255, 255, .06); }
@@ -629,3 +646,5 @@ kbd { font: 500 11px/1 var(--font-ui); color: var(--text-3); margin-left: 4px; }
 #pal-list .sugg { height: 38px; padding: 0 18px; }
 #pal-list .sugg .s-title { max-width: none; flex: 1; }
 #pal-list .sugg .s-url { flex: none; max-width: 42%; }
+#nt-sugg .s-del svg { width: 13px; height: 13px; }
+#nt-sugg .sugg.past > svg { color: var(--a1); }

@@ -90,7 +90,7 @@ let tools = null;
 let privateSession = null;
 let blocker = null;
 let blockerReady = false;
-let settings, bookmarks, history, downloadsStore;
+let settings, bookmarks, history, downloadsStore, searches;
 const downloads = new Map(); // id -> { item, info }
 const tabBlocked = new Map(); // webContentsId -> numero di richieste bloccate
 const pendingBlockedNotify = new Set();
@@ -196,6 +196,60 @@ function rebuildCustomEngine() {
 
 // Download con la rete di Chromium (net.fetch): il fetch di Node (undici) va in crash con
 // molti file grandi in parallelo ("assert(!this.paused)").
+// ------------------------------------------------------------------ ricerche fatte e previsioni
+
+// Pagine dei risultati dei motori di ricerca: da qui si ricava cosa è stato cercato.
+const SEARCH_PAGES = [
+  [/(^|\.)google\.[a-z.]+$/, '/search', 'q'],
+  [/(^|\.)bing\.com$/, '/search', 'q'],
+  [/^duckduckgo\.com$/, '/', 'q'],
+  [/^search\.brave\.com$/, '/search', 'q'],
+  [/(^|\.)ecosia\.org$/, '/search', 'q'],
+];
+
+function searchedText(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, '');
+    const hit = SEARCH_PAGES.find(([h, p]) => h.test(host) && u.pathname === p);
+    const q = hit && u.searchParams.get(hit[2])?.replace(/\s+/g, ' ').trim();
+    return q && q.length <= 200 ? q : null;
+  } catch { return null; }
+}
+
+function rememberSearch(q) {
+  const list = searches.get();
+  const key = q.toLowerCase();
+  const i = list.findIndex((s) => s.q.toLowerCase() === key);
+  const old = i >= 0 ? list.splice(i, 1)[0] : null;
+  list.unshift({ q, time: Date.now(), n: (old?.n || 0) + 1 });
+  if (list.length > 500) list.length = 500;
+  searches.save();
+}
+
+// Servizi di completamento. Brave ed Ecosia non li offrono a programmi esterni: per loro si usa
+// DuckDuckGo, che non profila chi cerca.
+const SUGGEST_URLS = {
+  google: (q) => `https://suggestqueries.google.com/complete/search?client=firefox&hl=it&ie=utf-8&oe=utf-8&q=${q}`,
+  bing: (q) => `https://www.bing.com/osjson.aspx?market=it-IT&query=${q}`,
+  duckduckgo: (q) => `https://duckduckgo.com/ac/?type=list&kl=it-it&q=${q}`,
+};
+const suggestCache = new Map();
+
+async function predictions(q, engineId) {
+  const make = SUGGEST_URLS[engineId] || SUGGEST_URLS.duckduckgo;
+  const url = make(encodeURIComponent(q));
+  if (suggestCache.has(url)) return suggestCache.get(url);
+  try {
+    const res = await net.fetch(url, { signal: AbortSignal.timeout(1500), credentials: 'omit' });
+    const data = res.ok ? await res.json() : null;
+    const list = Array.isArray(data?.[1]) ? data[1].filter((x) => typeof x === 'string').slice(0, 8) : [];
+    suggestCache.set(url, list);
+    if (suggestCache.size > 300) suggestCache.delete(suggestCache.keys().next().value);
+    return list;
+  } catch { return []; }
+}
+
 const netFetch = (url) => net.fetch(url, { bypassCustomProtocolHandlers: true });
 
 // Le liste si scaricano qui (in modo asincrono, la finestra resta libera); se qualcuna non
@@ -842,7 +896,7 @@ function setupGuestContents(contents) {
 function registerIpc(ses) {
   ipcMain.handle('settings:get', () => settings.get());
   ipcMain.handle('settings:set', (_e, patch) => {
-    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab', 'sleepAfter', 'sleepSkip'];
+    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab', 'sleepAfter', 'sleepSkip', 'searchSuggest'];
     const s = settings.get();
     for (const key of allowed) if (key in patch) s[key] = patch[key];
     settings.save();
@@ -1000,6 +1054,8 @@ function registerIpc(ses) {
       if (list.length > 5000) list.length = 5000;
     }
     history.save();
+    const q = searchedText(entry.url);
+    if (q) rememberSearch(q);
   });
   ipcMain.handle('history:update', (_e, url, patch) => {
     const item = history.get().find((h) => h.url === url);
@@ -1018,7 +1074,28 @@ function registerIpc(ses) {
   ipcMain.handle('history:remove', (_e, time) => {
     history.set(history.get().filter((h) => h.time !== time));
   });
-  ipcMain.handle('history:clear', () => history.set([]));
+  ipcMain.handle('history:clear', () => { history.set([]); searches.set([]); });
+
+  // Suggerimenti mentre si scrive: ricerche già fatte (sempre) e previsioni del motore (se attive).
+  ipcMain.handle('search:suggest', async (_e, text, engineId, remote) => {
+    const q = String(text || '').replace(/\s+/g, ' ').trimStart().slice(0, 200);
+    const ql = q.toLowerCase().trim();
+    const words = ql.split(' ').filter(Boolean);
+    const past = searches.get()
+      .filter((s) => {
+        const sl = s.q.toLowerCase();
+        return !ql || (sl !== ql && (sl.startsWith(ql) || words.every((w) => sl.includes(w))));
+      })
+      .map((s) => ({ ...s, rank: (s.q.toLowerCase().startsWith(ql) ? 2 : 1) * Math.log2(2 + s.n) / (1 + (Date.now() - s.time) / 6048e5) }))
+      .sort((a, b) => b.rank - a.rank)
+      .slice(0, ql ? 3 : 6)
+      .map((s) => s.q);
+    const remoteList = remote && ql && !/^[a-z]+:\/\//i.test(ql) ? await predictions(q, engineId) : [];
+    return { past, remote: remoteList };
+  });
+  ipcMain.handle('search:forget', (_e, q) => {
+    searches.set(searches.get().filter((s) => s.q.toLowerCase() !== String(q).toLowerCase()));
+  });
 
   ipcMain.handle('downloads:get', () => allDownloads());
   ipcMain.handle('downloads:open', (_e, id) => {
@@ -1053,6 +1130,7 @@ function registerIpc(ses) {
     await ses.clearStorageData();
     await ses.clearCache();
     history.set([]);
+    searches.set([]);
     return true;
   });
 
@@ -1123,11 +1201,13 @@ app.whenReady().then(async () => {
     session: [],
     blockedTotal: 0,
     sleepAfter: 15, // minuti prima di mettere in pausa una scheda non usata (0 = mai)
+    searchSuggest: true, // previsioni del motore di ricerca mentre si scrive
     sleepSkip: ['discord.com', 'web.whatsapp.com', 'open.spotify.com', 'music.youtube.com'], // mai in pausa
   });
   bookmarks = new Store(dir, 'bookmarks', []);
   history = new Store(dir, 'history', []);
   downloadsStore = new Store(dir, 'downloads', []);
+  searches = new Store(dir, 'searches', []);
 
   Menu.setApplicationMenu(null);
 
@@ -1142,7 +1222,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
-  for (const s of [settings, bookmarks, history, downloadsStore]) s?.flush();
+  for (const s of [settings, bookmarks, history, downloadsStore, searches]) s?.flush();
 });
 
 app.on('window-all-closed', () => app.quit());
