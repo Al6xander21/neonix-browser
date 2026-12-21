@@ -118,12 +118,35 @@ document.addEventListener('error', (e) => {
 }, true);
 
 let toastTimer;
-function toast(msg) {
+// Avviso in basso. Con dei pulsanti (actions: [[testo, funzione, principale?]]) resta più a
+// lungo e si può cliccare; onTimeout parte se scade senza risposta.
+function toast(msg, actions = null, { ms, onTimeout } = {}) {
   const el = $('#toast');
-  el.textContent = msg;
-  el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
+  toast.pendingTimeout?.();
+  toast.pendingTimeout = null;
+  el.textContent = msg;
+  el.classList.toggle('actions', !!actions);
+  if (actions) {
+    const row = document.createElement('span');
+    row.className = 'toast-actions';
+    for (const [label, run, primary] of actions) {
+      const b = document.createElement('button');
+      b.className = `btn small${primary ? ' primary' : ''}`;
+      b.textContent = label;
+      b.addEventListener('click', () => { toast.pendingTimeout = null; el.classList.remove('show'); run(); });
+      row.append(b);
+    }
+    el.append(row);
+  }
+  el.classList.add('show');
+  toast.pendingTimeout = onTimeout || null;
+  toastTimer = setTimeout(() => {
+    el.classList.remove('show');
+    const t = toast.pendingTimeout;
+    toast.pendingTimeout = null;
+    t?.();
+  }, ms || (actions ? 7000 : 2000));
 }
 
 const activeTab = () => tabs.find((t) => t.id === activeId);
@@ -727,8 +750,17 @@ function updateErrorPage() {
   if (!t?.error) { ep.hidden = true; return; }
   ep.hidden = false;
   const host = hostOf(t.error.url || t.url) || t.error.url || t.url;
-  $('#err-code').textContent = t.error.desc || 'ERR_FAILED';
-  $('#err-desc').textContent = `${host} non risponde o l'indirizzo non è corretto. Controlla la connessione e riprova.`;
+  // -20 = ERR_BLOCKED_BY_CLIENT: pagina di pubblicità, popup o truffe fermata dallo scudo.
+  const blocked = t.error.code === -20;
+  ep.classList.toggle('blocked', blocked);
+  $('#err-title').textContent = blocked ? 'Pagina bloccata da Neonix' : 'Impossibile raggiungere il sito';
+  $('#err-code').textContent = blocked ? host : (t.error.desc || 'ERR_FAILED');
+  $('#err-desc').textContent = blocked
+    ? 'Questo sito serve pubblicità invadenti, popup o truffe: Neonix l\'ha fermato prima che si aprisse.'
+    : `${host} non risponde o l'indirizzo non è corretto. Controlla la connessione e riprova.`;
+  $('#err-retry').hidden = blocked;
+  $('#err-back').hidden = !blocked;
+  $('#err-allow').hidden = !blocked;
 }
 
 let statusTimer;
@@ -1576,7 +1608,7 @@ async function renderDownloadsPanel(body) {
 // ------------------------------------------------------------------ pannello Scudo
 
 const FILTER_INFO = [
-  ['ads', 'Pubblicità e popup', 'EasyList, uBlock Origin, AdGuard Base e Popup', true],
+  ['ads', 'Pubblicità, popup e truffe', 'EasyList, uBlock Origin, AdGuard Base e Popup, Phishing Filter', true],
   ['italian', 'Siti italiani', 'EasyList Italia'],
   ['tracking', 'Tracciamento', 'EasyPrivacy, uBlock Privacy, AdGuard Tracking'],
   ['cookies', 'Avvisi sui cookie', 'Nasconde i banner dei cookie (su pochi siti può bloccare i contenuti)'],
@@ -1602,10 +1634,17 @@ function renderShieldPanel(body) {
   const wl = shield.whitelist.length
     ? shield.whitelist.map((h) => `<div class="wl-item"><span>${esc(h)}</span><button class="icon-btn small" data-wl="${esc(h)}" title="Riattiva il blocco">${icon('close')}</button></div>`).join('')
     : '<div class="p-sub" style="margin-top:6px">Nessun sito escluso. Per escluderne uno usa il lucchetto nella barra degli indirizzi.</div>';
+  const siteRow = (h, attr, sub) => `<div class="wl-item"><span>${esc(h)}${sub ? ` <em>${esc(sub)}</em>` : ''}</span><button class="icon-btn small" ${attr}="${esc(h)}" title="Togli dall'elenco">${icon('close')}</button></div>`;
+  const popupSites = (shield.popupAllow || []).length
+    ? `<div class="set-row" style="display:block"><div class="p-sub">Siti con le finestre consentite</div>${shield.popupAllow.map((h) => siteRow(h, 'data-popallow')).join('')}</div>` : '';
+  const notif = Object.entries(shield.notify || {});
+  const notifySites = notif.length
+    ? `<div class="set-row" style="display:block"><div class="p-sub">Notifiche: scelte fatte per i siti</div>${notif.map(([h, ok]) => siteRow(h, 'data-notify', ok ? 'consentite' : 'bloccate')).join('')}</div>`
+    : '<div class="set-row"><div class="p-sub">Quando un sito vuole mandarti notifiche, Neonix te lo chiede. Senza risposta, le blocca.</div></div>';
   const rules = customDraft ?? shield.customRules ?? '';
   const ruleCount = rules.split('\n').filter((l) => l.trim() && !l.trim().startsWith('!')).length;
   const listInfo = shield.building ? 'Aggiornamento filtri in corso…'
-    : `${shield.listsDate ? `Filtri del ${new Date(shield.listsDate).toLocaleDateString('it-IT')}` : 'Filtri non ancora scaricati'} · ${fmtNum(shield.popupRules || 0)} regole anti-popup`;
+    : `${shield.listsDate ? `Filtri del ${new Date(shield.listsDate).toLocaleDateString('it-IT')}` : 'Filtri non ancora scaricati'}, ${fmtNum(shield.popupRules || 0)} siti di pubblicità e truffe bloccati`;
   const scroll = body.scrollTop;
   body.innerHTML = `<div>
     <div class="sh-hero ${shield.enabled ? 'on' : ''}">
@@ -1633,6 +1672,12 @@ function renderShieldPanel(body) {
       <label class="switch"><input type="checkbox" data-privacy="params" ${pv.params ? 'checked' : ''}><span></span></label></div>
     <div class="set-row"><div><div class="p-title">Chiedi di non essere tracciato</div><div class="p-sub">Invia ai siti i segnali Global Privacy Control e Do Not Track</div></div>
       <label class="switch"><input type="checkbox" data-privacy="gpc" ${pv.gpc ? 'checked' : ''}><span></span></label></div>
+
+    <div class="p-group">Finestre e notifiche</div>
+    <div class="set-row"><div><div class="p-title">Blocca le finestre indesiderate</div><div class="p-sub">Ferma schede e finestre aperte da clic su sfondi, video o link invisibili. I link e i pulsanti di accesso funzionano come sempre.</div></div>
+      <label class="switch"><input type="checkbox" data-privacy="popups" ${pv.popups !== false ? 'checked' : ''}><span></span></label></div>
+    ${popupSites}
+    ${notifySites}
 
     <div class="p-group">Regole personalizzate</div>
     <div class="set-row" style="display:block">
@@ -1679,6 +1724,16 @@ function renderShieldPanel(body) {
     renderPanel();
   });
   body.querySelector('#sh-pick').addEventListener('click', () => startPicker());
+  body.querySelectorAll('[data-popallow]').forEach((el) => el.addEventListener('click', async () => {
+    await saveSetting({ popupAllow: (settings.popupAllow || []).filter((h) => h !== el.dataset.popallow) });
+    shield = await api.adblock.status(); renderPanel();
+  }));
+  body.querySelectorAll('[data-notify]').forEach((el) => el.addEventListener('click', async () => {
+    const n = { ...(settings.notify || {}) };
+    delete n[el.dataset.notify];
+    await saveSetting({ notify: n });
+    shield = await api.adblock.status(); renderPanel();
+  }));
   body.querySelectorAll('[data-wl]').forEach((el) => el.addEventListener('click', async () => {
     shield = await api.adblock.setSite(el.dataset.wl, true);
     updateShield(); renderPanel();
@@ -2016,6 +2071,28 @@ function bindUi() {
   $('#find-next').addEventListener('click', () => findStep(true));
   $('#find-prev').addEventListener('click', () => findStep(false));
   $('#find-close').addEventListener('click', closeFind);
+  $('#err-back').addEventListener('click', () => {
+    const t = activeTab();
+    if (!t) return;
+    const blockedHost = hostOf(t.error?.url || '');
+    let cur = '';
+    let back = false;
+    try { cur = t.webview?.getURL() || ''; back = t.webview?.canGoBack(); } catch { /* non pronta */ }
+    t.error = null;
+    updateErrorPage();
+    // Il sito di prima è ancora aperto sotto l'avviso (la pagina bloccata non si è mai caricata).
+    if (/^https?:/.test(cur) && hostOf(cur) !== blockedHost) { t.url = cur; t.title = t.webview.getTitle() || hostOf(cur); updateAddress(); updateNav(); renderTabs(); return; }
+    if (back) t.webview.goBack(); else if (tabs.length > 1) closeTab(t.id); else goHome(t);
+  });
+  $('#err-allow').addEventListener('click', async () => {
+    const t = activeTab();
+    if (!t?.error) return;
+    const url = t.error.url || t.url;
+    await api.adblock.allowOnce(url);
+    t.error = null;
+    updateErrorPage();
+    navigate(url);
+  });
   $('#err-retry').addEventListener('click', () => { const t = activeTab(); if (t) { t.error = null; updateErrorPage(); if (t.webview) t.webview.reload(); else navigate(t.url); } });
 
   document.addEventListener('keydown', (e) => {
@@ -2036,9 +2113,37 @@ function bindUi() {
   api.onShortcut(runShortcut);
   api.onOpenTab(({ url, background, private: priv }) => createTab(url, { background: !!background, afterActive: true, private: !!priv }));
   api.onSearch((q, priv) => createTab(toUrl(q), { afterActive: true, private: !!priv }));
-  api.onPopupBlocked(({ url }) => {
-    toast(`Popup pubblicitario bloccato (${hostOf(url) || 'sito sconosciuto'})`);
+  api.onPopupBlocked(({ url, page, wcId }) => {
     replay($('#btn-shield'), 'bump');
+    const tab = tabs.find((t) => t.wcId === wcId);
+    const site = hostOf(page || tab?.url || '');
+    const actions = [['Apri comunque', () => createTab(url, { afterActive: true, private: !!tab?.private })]];
+    if (site) {
+      actions.push([`Consenti su ${site.replace(/^www\./, '')}`, async () => {
+        await api.popup.allowSite(site);
+        toast(`Finestre consentite su ${site.replace(/^www\./, '')}`);
+        tab?.webview?.reload();
+      }]);
+    }
+    toast(`Finestra pubblicitaria bloccata: ${hostOf(url) || 'sito sconosciuto'}`, actions);
+  });
+  // Pagina intera di pubblicità/truffe fermata dallo scudo: la scheda mostra "Pagina bloccata".
+  api.onPageBlocked(({ wcId, url }) => {
+    const tab = tabs.find((t) => t.wcId === wcId);
+    if (!tab) return;
+    tab.error = { code: -20, desc: 'ERR_BLOCKED_BY_CLIENT', url };
+    tab.loading = false;
+    tab.title = `Bloccata: ${hostOf(url)}`;
+    renderTabs();
+    if (tab.id === activeId) { updateErrorPage(); updateProgress(); }
+  });
+  // Un sito chiede di mandare notifiche: decide l'utente (la scelta resta salvata).
+  api.onPermissionAsk(({ id, host }) => {
+    const name = host.replace(/^www\./, '');
+    toast(`${name} vuole mostrarti notifiche`, [
+      ['Blocca', () => api.permission.answer(id, false, true)],
+      ['Consenti', () => api.permission.answer(id, true, true), true],
+    ], { ms: 25000, onTimeout: () => api.permission.answer(id, false, false) });
   });
   api.win.onFullscreen((on) => document.body.classList.toggle('fullscreen', on));
   api.settings.onChange((s) => { settings = s; applySettings(); });

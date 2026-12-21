@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('neonix', {
     status: invoke('adblock:status'),
     setGlobal: invoke('adblock:set-global'),
     setSite: invoke('adblock:set-site'),
+    allowOnce: invoke('adblock:allow-once'),
     tabCount: invoke('adblock:tab-count'),
     resetTab: invoke('adblock:reset-tab'),
     updateLists: invoke('adblock:update-lists'),
@@ -52,6 +53,10 @@ contextBridge.exposeInMainWorld('neonix', {
   gameMode: invoke('game:set'),
   onOpenTab: on('tabs:open'),
   onPopupBlocked: on('popup:blocked'),
+  onPermissionAsk: on('permission:ask'),
+  onPageBlocked: on('page:blocked'),
+  permission: { answer: invoke('permission:answer') },
+  popup: { allowSite: invoke('popup:allow-site') },
   onSearch: on('tabs:search'),
   onShortcut: on('shortcut'),
 });

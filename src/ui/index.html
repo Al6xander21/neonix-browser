@@ -152,10 +152,14 @@
       <section id="errorpage" hidden>
         <div class="err-card">
           <svg class="err-logo"><use href="#logo"/></svg>
-          <h2>Impossibile raggiungere il sito</h2>
+          <h2 id="err-title">Impossibile raggiungere il sito</h2>
           <p id="err-desc"></p>
           <code id="err-code">ERR</code>
           <button class="btn primary" id="err-retry"><svg><use href="#i-reload"/></svg>Riprova</button>
+          <div class="err-actions">
+            <button class="btn primary" id="err-back" hidden>Torna indietro</button>
+            <button class="btn" id="err-allow" hidden>Apri comunque</button>
+          </div>
         </div>
       </section>
 

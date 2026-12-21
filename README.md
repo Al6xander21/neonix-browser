@@ -52,6 +52,7 @@ La versione portatile non si aggiorna da sola.
   - interruttore "Blocca su questo sito" per disattivarlo solo sul sito aperto;
   - contatore degli elementi bloccati nella pagina e in totale;
   - liste EasyList, EasyList Italia, uBlock Origin, EasyPrivacy e Peter Lowe, aggiornate da sole ogni 3 giorni o con "Aggiorna liste".
+- **Blocco finestre e siti pericolosi**: le schede aperte da clic su sfondi, video o link invisibili vengono fermate (i link veri e i pulsanti di accesso o condivisione funzionano). Le pagine intere di reti pubblicitarie, popup e truffe mostrano "Pagina bloccata" con "Apri comunque". I siti devono chiedere il permesso per mandare notifiche. Tutto regolabile dallo Scudo → Finestre e notifiche.
 - **Preferiti** (★ o Ctrl+D) con barra dei preferiti; **cronologia** con ricerca; **download** con avanzamento, pausa e annullamento (i file vanno nella cartella Download).
 - **Opzioni**: 6 colori neon (compreso RGB animato), motore di ricerca (Google, DuckDuckGo, Bing, Brave, Ecosia), riapertura delle schede all'avvio, animazioni on/off e cancellazione dei dati di navigazione.
 - **Prestazioni** (Ctrl+Maiusc+E): RAM e processore di ogni scheda. Le schede non usate da 15 minuti vanno in pausa da sole e si riaprono dove le avevi lasciate.

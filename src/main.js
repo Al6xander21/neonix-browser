@@ -26,7 +26,8 @@ const LISTS_MAX_AGE = 3 * 24 * 60 * 60 * 1000; // aggiorna le liste ogni 3 giorn
 const AG = (n) => `https://filters.adtidy.org/extension/ublock/filters/${n}.txt`;
 const pick = (lists, name) => lists.filter((u) => u.endsWith(name));
 const FILTER_GROUPS = {
-  ads: [...adsLists, AG('2_without_easylist'), AG(19)], // pubblicità + popup (EasyList, uBlock, AdGuard Base/Popup)
+  // pubblicità + popup (EasyList, uBlock, AdGuard Base/Popup) + siti di truffe e phishing
+  ads: [...adsLists, AG('2_without_easylist'), AG(19), 'https://malware-filter.gitlab.io/malware-filter/phishing-filter-ag.txt'],
   italian: ['https://easylist-downloads.adblockplus.org/easylistitaly.txt'],
   tracking: [...adsAndTrackingLists.filter((u) => !adsLists.includes(u)), AG(3)], // EasyPrivacy, uBlock Privacy, AdGuard Tracking
   cookies: [...pick(fullLists, 'easylist-cookie.txt'), ...pick(fullLists, 'annoyances-cookies.txt'), AG(18)],
@@ -34,7 +35,10 @@ const FILTER_GROUPS = {
   social: [AG(4)], // pulsanti e widget dei social
 };
 const DEFAULT_FILTERS = { ads: true, italian: true, tracking: true, cookies: false, annoyances: false, social: false };
-const DEFAULT_PRIVACY = { params: true, gpc: true };
+const DEFAULT_PRIVACY = { params: true, gpc: true, popups: true };
+// Liste da cui si ricavano i siti da non aprire affatto (pubblicità, popup, truffe): non quelle
+// sul tracciamento, che contengono anche siti visitabili.
+const STRICT_LISTS = new Set([...FILTER_GROUPS.ads, ...FILTER_GROUPS.italian]);
 
 function filterChoice() {
   return { ...DEFAULT_FILTERS, ...(settings.get().filters || {}), ads: true };
@@ -260,15 +264,15 @@ async function downloadLists(lists) {
     if (!res.ok) throw new Error(`${res.status} ${u}`);
     return res.text();
   }));
-  const texts = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
-  return { texts, failed: results.length - texts.length };
+  const ok = results.map((r, i) => [r, lists[i]]).filter(([r]) => r.status === 'fulfilled');
+  return { texts: ok.map(([r]) => r.value), strict: ok.map(([, u]) => STRICT_LISTS.has(u)), failed: results.length - ok.length };
 }
 
 // L'analisi delle regole avviene in un processo separato (engine-worker.js): fatta qui
 // bloccherebbe la finestra per oltre un minuto.
 let buildSeq = 0;
 async function buildEngineInWorker(lists) {
-  const { texts, failed } = await downloadLists(lists);
+  const { texts, strict, failed } = await downloadLists(lists);
   if (!texts.length) return { ok: false, error: 'nessuna lista scaricata (offline?)' };
   let resources = null;
   try { resources = await fetchResources(netFetch); } catch { /* facoltative */ }
@@ -279,7 +283,7 @@ async function buildEngineInWorker(lists) {
     const timer = setTimeout(() => { finish({ ok: false, error: 'tempo scaduto' }); child.kill(); }, 10 * 60 * 1000);
     child.once('message', (msg) => { clearTimeout(timer); finish(msg); child.kill(); });
     child.once('exit', (code) => { clearTimeout(timer); finish({ ok: false, error: `processo terminato (${code})` }); });
-    child.postMessage({ texts, resources });
+    child.postMessage({ texts, strict, resources });
   });
   return { ...result, failed };
 }
@@ -312,7 +316,7 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
     if (result.ok) {
       const bytes = result.engine instanceof Uint8Array ? result.engine : new Uint8Array(result.engine);
       engine = ElectronBlocker.deserialize(bytes);
-      popupList = result.popupHosts;
+      popupList = result.hosts;
       try {
         await fs.promises.writeFile(cacheFile, bytes);
         for (const f of fs.readdirSync(dir)) if (/^popup-hosts.*\.json$/.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch { /* ok */ } }
@@ -362,6 +366,13 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
         bumpStat('params');
         return callback({ redirectURL: clean });
       }
+    }
+    if (details.resourceType === 'mainFrame' && isBadPage(details.url)) {
+      countBlockedFor(details.webContentsId);
+      bumpStat('popups');
+      // La scheda non riceve un errore di caricamento: l'avviso "Pagina bloccata" lo chiede Neonix.
+      send('page:blocked', { wcId: details.webContentsId, url: details.url });
+      return callback({ cancel: true });
     }
     // Regole personalizzate (incluse quelle create con "Blocca elemento").
     if (customEngine && details.resourceType !== 'mainFrame') {
@@ -424,7 +435,11 @@ async function initBlocker(ses, { forceRefresh = false } = {}) {
   blocker.enableBlockingInSession(ses);
   if (privateSession) protectPrivate(ses);
   blockerReady = true;
-  if (popupList) popupHosts = new Set(popupList);
+  if (popupList) {
+    // Vecchio formato (solo elenco popup) o nuovo { popup, bad }.
+    popupHosts = new Set(Array.isArray(popupList) ? popupList : popupList.popup);
+    badHosts = new Set(Array.isArray(popupList) ? [] : popupList.bad);
+  }
   engineBuilding = false;
   send('adblock:status', adblockStatus());
 }
@@ -526,6 +541,8 @@ function statsSummary() {
 // Il motore Ghostery ignora le regole "$popup" delle liste: le estraiamo noi e le usiamo
 // per bloccare le finestre/schede pubblicitarie aperte dai siti.
 let popupHosts = new Set();
+let badHosts = new Set(); // siti interi di pubblicità/popup/truffe: non si aprono nemmeno come pagina
+const allowedOnce = new Set(); // siti aperti comunque dall'utente (fino alla chiusura di Neonix)
 const AD_CLICK_HOSTS = /(^|\.)(googleadservices\.com|doubleclick\.net|googlesyndication\.com|adservice\.google\.[a-z.]+|ad\.doubleclick\.net)$/i;
 const AD_CLICK_PATH = /\/pagead\/|\/aclk\?|[?&]adurl=/i;
 
@@ -547,7 +564,7 @@ function isAdPopup(url, openerUrl) {
   try { u = new URL(url); } catch { return false; }
   if (!/^https?:$/.test(u.protocol)) return false;
   if (AD_CLICK_HOSTS.test(u.hostname) || AD_CLICK_PATH.test(u.pathname + u.search)) return true;
-  if (hostMatches(popupHosts, u.hostname)) return true;
+  if (hostMatches(popupHosts, u.hostname) || hostMatches(badHosts, u.hostname)) return true;
   // Domini pubblicitari delle liste normali (valutati come se fossero un riquadro incorporato)
   try {
     const { match } = blocker.match(Request.fromRawDetails({ url, sourceUrl: openerUrl || '', type: 'sub_frame' }));
@@ -555,14 +572,31 @@ function isAdPopup(url, openerUrl) {
   } catch { return false; }
 }
 
+// Pagina intera di un sito di pubblicità, popup o truffe (es. una scheda aperta da un sito
+// o un reindirizzamento): al suo posto compare l'avviso "Pagina bloccata" con "Apri comunque".
+function isBadPage(url) {
+  if (!blockerReady) return false;
+  let host;
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return false; }
+  if (allowedOnce.has(host) || isSiteAllowed(url)) return false;
+  return hostMatches(badHosts, host) || hostMatches(popupHosts, host);
+}
+
+function popupGuardFor(top) {
+  return privacyChoice().popups !== false && !(settings.get().popupAllow || []).some((h) => hostOf(top) === h || hostOf(top).endsWith(`.${h}`));
+}
+
 function scriptletsFor(url, wc) {
-  const none = { code: '', youtube: false };
-  if (!blocker || !blockerReady || !settings.get().adblock || !/^https?:/i.test(url)) return none;
+  const none = { code: '', youtube: false, guard: false };
+  if (!settings.get().adblock || !/^https?:/i.test(url)) return none;
   let top = url;
   try { top = wc.getURL() || url; } catch { /* ignora */ }
+  if (!/^https?:/i.test(top)) top = url;
   if (isSiteAllowed(top) || isSiteAllowed(url)) return none;
   const parsed = parseDomain(url);
-  if (YOUTUBE_HOSTS.test(parsed.hostname || '')) return { code: '', youtube: true };
+  if (YOUTUBE_HOSTS.test(parsed.hostname || '')) return { code: '', youtube: true, guard: false };
+  const guard = popupGuardFor(top);
+  if (!blocker || !blockerReady) return { ...none, guard };
   const { active, scripts } = blocker.getCosmeticsFilters({
     url,
     hostname: parsed.hostname || '',
@@ -573,8 +607,8 @@ function scriptletsFor(url, wc) {
     getRulesFromHostname: true,
     getRulesFromDOM: false,
   });
-  if (active === false || !scripts.length) return none;
-  return { code: scripts.map((s) => `try{${s}}catch(e){}`).join('\n'), youtube: false };
+  if (active === false || !scripts.length) return { ...none, guard };
+  return { code: scripts.map((s) => `try{${s}}catch(e){}`).join('\n'), youtube: false, guard };
 }
 
 function scheduleBlockedFlush() {
@@ -603,7 +637,9 @@ function adblockStatus() {
     privacy: privacyChoice(),
     stats: statsSummary(),
     customRules: s.customRules || '',
-    popupRules: popupHosts.size,
+    popupRules: popupHosts.size + badHosts.size,
+    popupAllow: s.popupAllow || [],
+    notify: s.notify || {},
   };
 }
 
@@ -896,7 +932,7 @@ function setupGuestContents(contents) {
 function registerIpc(ses) {
   ipcMain.handle('settings:get', () => settings.get());
   ipcMain.handle('settings:set', (_e, patch) => {
-    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab', 'sleepAfter', 'sleepSkip', 'searchSuggest'];
+    const allowed = ['searchEngine', 'accent', 'showBookmarksBar', 'restoreSession', 'animations', 'newtab', 'sleepAfter', 'sleepSkip', 'searchSuggest', 'popupAllow', 'notify'];
     const s = settings.get();
     for (const key of allowed) if (key in patch) s[key] = patch[key];
     settings.save();
@@ -962,6 +998,31 @@ function registerIpc(ses) {
   ipcMain.on('neonix:scriptlets', (event, url) => {
     try { event.returnValue = scriptletsFor(String(url || ''), event.sender); } catch { event.returnValue = { code: '', youtube: false }; }
   });
+  // Finestra fermata dal blocco nelle pagine (frame-preload.js).
+  const lastPopupNotice = new Map();
+  ipcMain.on('neonix:popup-blocked', (event, url) => {
+    const wc = event.sender;
+    countBlockedFor(wc.id);
+    bumpStat('popups');
+    const now = Date.now();
+    if (now - (lastPopupNotice.get(wc.id) || 0) < 1500) return; // raffiche: un avviso solo
+    lastPopupNotice.set(wc.id, now);
+    let page = '';
+    try { page = wc.getURL(); } catch { /* chiusa */ }
+    wc.hostWebContents?.send('popup:blocked', { url: String(url), page, wcId: wc.id });
+  });
+  ipcMain.handle('popup:allow-site', (_e, host) => {
+    const h = String(host || '').replace(/^www\./, '').toLowerCase();
+    const s = settings.get();
+    if (h && !(s.popupAllow || []).includes(h)) s.popupAllow = [...(s.popupAllow || []), h];
+    settings.save();
+    return true;
+  });
+  ipcMain.handle('adblock:allow-once', (_e, url) => {
+    try { allowedOnce.add(new URL(url).hostname.toLowerCase()); } catch { /* indirizzo non valido */ }
+    return true;
+  });
+  ipcMain.handle('permission:answer', (_e, id, allow, remember) => answerPermission(id, allow, remember));
   ipcMain.handle('adblock:status', () => adblockStatus());
   ipcMain.handle('adblock:set-global', (_e, enabled) => {
     settings.get().adblock = !!enabled;
@@ -1174,14 +1235,51 @@ async function widevineReady() {
   }
 }
 
+// Notifiche: le chiede il sito, decide l'utente (i siti di spam le chiedono appena si apre la
+// pagina per mandare pubblicità). La scelta resta salvata per sito.
+const pendingPermissions = new Map();
+let permissionSeq = 0;
+
+function notifyChoice(host) { return (settings.get().notify || {})[host]; }
+
+function askNotifications(wc, host, callback) {
+  const saved = notifyChoice(host);
+  if (saved !== undefined) { callback(saved === true); return; }
+  if (isPrivate(wc) || hostMatches(badHosts, host) || hostMatches(popupHosts, host)) { callback(false); return; }
+  const id = ++permissionSeq;
+  const timer = setTimeout(() => answerPermission(id, false, false), 30000); // senza risposta: no
+  pendingPermissions.set(id, { host, callback, timer });
+  send('permission:ask', { id, host, kind: 'notifications', wcId: wc.id });
+}
+
+function answerPermission(id, allow, remember) {
+  const p = pendingPermissions.get(id);
+  if (!p) return;
+  pendingPermissions.delete(id);
+  clearTimeout(p.timer);
+  if (remember) {
+    const s = settings.get();
+    s.notify = { ...(s.notify || {}), [p.host]: !!allow };
+    settings.save();
+  }
+  p.callback(!!allow);
+}
+
 function setupSession(ses) {
   ses.setUserAgent(cleanUserAgent(ses.getUserAgent()));
-  ses.setPermissionRequestHandler((wc, permission, callback) => {
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (permission === 'notifications') {
+      askNotifications(wc, hostOf(details?.requestingUrl || wc.getURL()), callback);
+      return;
+    }
     // Permessi comuni consentiti; quelli più sensibili sono negati.
-    const ok = ['fullscreen', 'clipboard-sanitized-write', 'notifications', 'media', 'pointerLock', 'display-capture', 'mediaKeySystem'];
+    const ok = ['fullscreen', 'clipboard-sanitized-write', 'media', 'pointerLock', 'display-capture', 'mediaKeySystem'];
     if (permission === 'media' || permission === 'display-capture') tools.mediaGranted(wc); // in chiamata: mai in pausa
     callback(ok.includes(permission));
   });
+  ses.setPermissionCheckHandler((_wc, permission, origin) => (
+    permission === 'notifications' ? notifyChoice(hostOf(origin)) === true : true
+  ));
   setupGoogleLogin(ses);
   setupDownloads(ses);
 }

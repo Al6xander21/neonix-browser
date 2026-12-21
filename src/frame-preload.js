@@ -1,5 +1,5 @@
 // Gira all'inizio di ogni pagina (e di ogni iframe) aperta nelle schede.
-const { webFrame, ipcRenderer } = require('electron');
+const { webFrame, ipcRenderer, contextBridge } = require('electron');
 
 // YouTube: invece di impedire alla pubblicità di caricarsi (YouTube se ne accorge e blocca
 // il video), la lasciamo partire ma resta invisibile e muta e viene saltata all'istante.
@@ -268,12 +268,109 @@ const YOUTUBE_AD_SKIPPER = `(() => {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })()`;
 
+// 0b) Blocco finestre: i siti di pubblicità aggressiva aprono schede o finestre a ogni clic
+//     (anche cliccando su "play" o sullo sfondo), con link invisibili grandi come la pagina o
+//     con clic simulati. Una nuova finestra verso un ALTRO sito passa solo se l'utente ha
+//     davvero cliccato un link verso quel sito, o un pulsante di un servizio noto (accesso,
+//     condivisione, pagamento). Le finestre fermate compaiono in un avviso con "Apri comunque".
+const POPUP_GUARD = (report) => `(() => {
+  const report = window[${JSON.stringify(report)}];
+  if (typeof report !== 'function') return;
+  const site = (host) => {
+    const p = String(host || '').toLowerCase().replace(/\\.$/, '').split('.');
+    if (p.length <= 2 || /^\\d+$/.test(p[p.length - 1])) return p.join('.');
+    const n = p[p.length - 2].length <= 3 && p[p.length - 1].length === 2 ? 3 : 2; // es. co.uk, com.br
+    return p.slice(-n).join('.');
+  };
+  const here = site(location.hostname);
+  let topSite = here;
+  try { topSite = site(window.top.location.hostname); } catch (e) { topSite = null; }
+  // Servizi che aprono finestre legittime da un pulsante.
+  const KNOWN = /(^|\\.)(google\\.[a-z.]+|youtube\\.com|gstatic\\.com|facebook\\.com|fb\\.com|messenger\\.com|instagram\\.com|twitter\\.com|x\\.com|linkedin\\.com|pinterest\\.[a-z.]+|reddit\\.com|tumblr\\.com|whatsapp\\.com|telegram\\.org|t\\.me|discord\\.com|discord\\.gg|twitch\\.tv|tiktok\\.com|spotify\\.com|apple\\.com|icloud\\.com|microsoft\\.com|microsoftonline\\.com|live\\.com|office\\.com|github\\.com|gitlab\\.com|paypal\\.[a-z.]+|stripe\\.com|klarna\\.[a-z.]+|satispay\\.com|amazon\\.[a-z.]+|steampowered\\.com|steamcommunity\\.com|epicgames\\.com|wikipedia\\.org|yahoo\\.com|vk\\.com|bsky\\.app|threads\\.net|nexi\\.it|poste\\.it|agid\\.gov\\.it|spid\\.gov\\.it)$/i;
+  const CONTROL = 'a[href],area[href],button,input,select,textarea,label,summary,option,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=checkbox],[contenteditable]';
+  let gesture = null;
+  const remember = (e) => { if (e.isTrusted) gesture = { t: performance.now(), el: (e.composedPath && e.composedPath()[0]) || e.target }; };
+  for (const type of ['pointerdown', 'mousedown', 'click', 'touchstart', 'keydown']) addEventListener(type, remember, true);
+  const recent = () => (gesture && performance.now() - gesture.t < 2000 ? gesture : null);
+  const elementOf = (n) => (n && n.nodeType === 1 ? n : n && n.parentElement) || null;
+  // Link invisibile o vuoto grande come buona parte della pagina: è una trappola.
+  const isOverlay = (a) => {
+    try {
+      const r = a.getBoundingClientRect();
+      if (r.width * r.height < innerWidth * innerHeight * 0.3) return false;
+      const s = getComputedStyle(a);
+      if (Number(s.opacity) < 0.1 || s.visibility === 'hidden') return true;
+      return !a.textContent.trim() && !a.querySelector('img,picture,video,svg,canvas');
+    } catch (e) { return false; }
+  };
+  const blocked = (raw, viaLink) => {
+    let u;
+    try { u = new URL(raw, location.href); } catch (e) { return false; }
+    if (!/^https?:$/.test(u.protocol)) return false;
+    const target = site(u.hostname);
+    if (target === here || target === topSite) return false;
+    const g = recent();
+    if (!g) return true; // nessun clic dell'utente
+    const el = elementOf(g.el);
+    const ctl = el && el.closest(CONTROL);
+    if (!ctl) return true; // clic sullo sfondo, sul video, su un riquadro qualsiasi
+    const a = el.closest('a[href],area[href]');
+    if (a) {
+      if (isOverlay(a)) return true;
+      let linkSite = '';
+      try { linkSite = site(new URL(a.href, location.href).hostname); } catch (e) {}
+      if (linkSite === target) return false;
+      return !(viaLink && a === viaLink);
+    }
+    return !KNOWN.test(u.hostname);
+  };
+
+  const open = window.open;
+  const guardedOpen = function (url) {
+    if (url !== undefined && url !== '' && blocked(String(url))) { report(new URL(String(url), location.href).href); return null; }
+    return open.apply(this, arguments);
+  };
+  try { Object.defineProperty(guardedOpen, 'toString', { value: () => 'function open() { [native code] }' }); } catch (e) {}
+  window.open = guardedOpen;
+
+  // Link che aprono una nuova scheda: clic veri su trappole e clic simulati dagli script.
+  const newWindow = (a) => { const t = (a.getAttribute('target') || '').toLowerCase(); return t && t !== '_self' && t !== '_top' && t !== '_parent'; };
+  const check = (a, trusted) => {
+    if (!a || !a.href) return false;
+    if (trusted) return isOverlay(a) && blocked(a.href) && (report(a.href), true);
+    return newWindow(a) && blocked(a.href) && (report(a.href), true);
+  };
+  addEventListener('click', (e) => {
+    const a = elementOf(e.target) && elementOf(e.target).closest('a[href],area[href]');
+    if (a && check(a, e.isTrusted)) { e.preventDefault(); e.stopImmediatePropagation(); }
+  }, true);
+  // a.click() / dispatchEvent su link non inseriti nella pagina (non arrivano al listener qui sopra).
+  const A = [HTMLAnchorElement.prototype, HTMLAreaElement.prototype];
+  const origClick = HTMLElement.prototype.click;
+  HTMLElement.prototype.click = function () {
+    if ((this instanceof HTMLAnchorElement || this instanceof HTMLAreaElement) && !this.isConnected && check(this, false)) return;
+    return origClick.apply(this, arguments);
+  };
+  const origDispatch = EventTarget.prototype.dispatchEvent;
+  EventTarget.prototype.dispatchEvent = function (ev) {
+    if (ev && ev.type === 'click' && A.some((p) => p.isPrototypeOf(this)) && !this.isConnected && check(this, false)) return false;
+    return origDispatch.apply(this, arguments);
+  };
+  void A;
+})()`;
+
 // 0) Anti-pubblicità: gli scriptlet (es. quelli che tolgono le pubblicità di YouTube)
 //    devono partire PRIMA degli script del sito, quindi li chiediamo in modo sincrono.
 try {
   const res = ipcRenderer.sendSync('neonix:scriptlets', location.href) || {};
   if (res.code) webFrame.executeJavaScript(res.code);
   if (res.youtube && window === window.top) webFrame.executeJavaScript(YOUTUBE_AD_SKIPPER);
+  if (res.guard) {
+    // Canale con un nome casuale: la pagina non lo conosce in anticipo.
+    const name = `__nx${Math.random().toString(36).slice(2)}`;
+    contextBridge.exposeInMainWorld(name, (url) => ipcRenderer.send('neonix:popup-blocked', String(url).slice(0, 2000)));
+    webFrame.executeJavaScript(POPUP_GUARD(name));
+  }
 } catch { /* pagina speciale o blocco non pronto */ }
 
 // 1) Passkey: alcuni siti chiedono a Windows una passkey appena si apre la pagina, e così

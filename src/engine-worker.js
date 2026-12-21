@@ -23,14 +23,35 @@ function popupHostsFrom(texts) {
   return [...hosts];
 }
 
+// Siti interi da non aprire: regole "||sito^" senza percorso, valide su qualsiasi pagina, delle
+// liste su pubblicità, popup e truffe. Le eccezioni "@@||sito^" li tolgono.
+const PAGE_OK = new Set(['third-party', '3p', 'popup', 'all', 'document', 'doc', 'important']);
+function badHostsFrom(texts, strict) {
+  const bad = new Set();
+  const ok = new Set();
+  texts.forEach((text, i) => {
+    if (!strict[i]) return;
+    for (const raw of text.split('\n')) {
+      const m = /^(@@)?\|\|([a-z0-9.-]+\.[a-z]{2,})\^(?:\$([^#\s]+))?$/i.exec(raw.trim());
+      if (!m) continue;
+      const host = m[2].toLowerCase();
+      if (m[1]) { ok.add(host); continue; }
+      const opts = m[3] ? m[3].split(',') : [];
+      if (opts.every((o) => PAGE_OK.has(o))) bad.add(host);
+    }
+  });
+  for (const h of ok) bad.delete(h);
+  return [...bad];
+}
+
 process.parentPort.on('message', (event) => {
-  const { texts, resources } = event.data;
+  const { texts, strict = [], resources } = event.data;
   try {
     const engine = FiltersEngine.parse(texts.join('\n'), CONFIG);
     if (resources) {
       try { engine.updateResources(resources, String(resources.length)); } catch { /* ignora */ }
     }
-    process.parentPort.postMessage({ ok: true, engine: engine.serialize(), popupHosts: popupHostsFrom(texts) });
+    process.parentPort.postMessage({ ok: true, engine: engine.serialize(), hosts: { popup: popupHostsFrom(texts), bad: badHostsFrom(texts, strict) } });
   } catch (err) {
     process.parentPort.postMessage({ ok: false, error: String((err && err.message) || err) });
   }
